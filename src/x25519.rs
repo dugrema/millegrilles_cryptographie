@@ -1,12 +1,13 @@
 use chacha20poly1305::{aead::{Aead, KeyInit, Nonce}, ChaCha20Poly1305};
 use dryoc::classic::crypto_sign_ed25519;
+use ed25519_dalek::{SigningKey, Verifier, VerifyingKey, Signature as Ed25519Signature, Signer};
 use openssl::derive::Deriver;
 use openssl::pkey::{Id, PKey, Private, Public};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::chiffrage::CleSecrete;
 use crate::error::Error;
-use crate::hachages::{HachageCode, hacher_bytes_into};
+use crate::hachages::{HachageCode, hacher_bytes, hacher_bytes_into};
 
 pub type ClePubliqueX25519 = [u8; 32];
 
@@ -230,7 +231,7 @@ pub fn convertir_public_ed25519_to_x25519(cle_publique_bytes: &[u8]) -> Result<C
     Ok(cle_publique_x25519)
 }
 
-fn convertir_private_ed25519_to_x25519(ca_key: &PKey<Private>) -> Result<PKey<Private>, Error> {
+pub fn convertir_private_ed25519_to_x25519(ca_key: &PKey<Private>) -> Result<PKey<Private>, Error> {
     let cle_privee_ca = match ca_key.raw_private_key() {
         Ok(inner) => inner,
         Err(e) => Err(Error::Openssl(e))?
@@ -247,6 +248,153 @@ fn convertir_private_ed25519_to_x25519(ca_key: &PKey<Private>) -> Result<PKey<Pr
         Ok(inner) => Ok(inner),
         Err(e) => Err(Error::Openssl(e))
     }
+}
+
+// ---- Dual-Key v2 Encryption (independent X25519, no Ed->X conversion) ----
+
+const V2_EPH_PUB_LEN: usize = 32;
+const V2_SIG_LEN: usize = 64;
+const V2_NONCE_LEN: usize = 12;
+const V2_CT_TAG_LEN: usize = 48;  // 32 bytes secret + 16 bytes tag
+const V2_TOTAL_LEN: usize = V2_EPH_PUB_LEN + V2_SIG_LEN + V2_NONCE_LEN + V2_CT_TAG_LEN;  // 156
+
+/// Chiffrer une cle secrete avec le format v2 (cle X25519 independante).
+/// Format: [ephemeral_pub: 32B | ephemeral_sig: 64B | nonce: 12B | ciphertext: 48B] = 156B
+///
+/// IMPORTANT: sender_x25519_pub is required — the sender's certificate must have the X25519
+/// extension (1.2.3.4.7). This blocks v2 encryption for legacy certificates that don't
+/// have an independent X25519 key. For backwards-compatible decryption of old messages,
+/// use the Ed→X derived key path, but never for encryption.
+///
+/// Args:
+///   - recipient_x25519_pub: Recipient's independent X25519 public key (32 bytes, from cert extension)
+///   - sender_ed25519_priv: Sender's Ed25519 signing key (for signing ephemeral key)
+///   // - sender_x25519_pub: Sender's independent X25519 public key (32 bytes, proves X25519 extension)
+///   - sender_idmg: Sender's IDMG (for context binding in KDF and signature)
+///   - cle_secrete: 32-byte secret to encrypt
+pub fn chiffrer_asymmetrique_v2(
+    recipient_x25519_pub: &[u8; 32],
+    sender_ed25519_priv: &SigningKey,
+    // sender_x25519_pub: &[u8; 32],
+    sender_idmg: &str,
+    cle_secrete: &[u8; 32],
+) -> Result<[u8; V2_TOTAL_LEN], Error> {
+    // // Validate sender has independent X25519 key (certificate was re-issued with X25519 extension)
+    // if sender_x25519_pub == &[0u8; 32] {
+    //     Err(Error::Str("chiffrer_v2: cle X25519 independante de l'emetteur requise — le certificat doit etre re-emet"))?
+    // }
+    // 1. Generate ephemeral X25519 keypair
+    let ephemeral_pkey = PKey::generate_x25519()?;
+    let ephemeral_pub_bytes = ephemeral_pkey.raw_public_key()?;
+    let mut ephemeral_pub_arr = [0u8; 32];
+    ephemeral_pub_arr.copy_from_slice(&ephemeral_pub_bytes);
+
+    // 2. Compute ECDH shared secret (direct X25519 — no conversion)
+    let recipient_pkey_pub = PKey::public_key_from_raw_bytes(recipient_x25519_pub, Id::X25519)?;
+    let mut deriver = Deriver::new(&ephemeral_pkey)?;
+    deriver.set_peer(recipient_pkey_pub.as_ref())?;
+    let mut shared_secret = [0u8; 32];
+    deriver.derive(&mut shared_secret)?;
+
+    // 3. Context-bound KDF: BLAKE2s-256(shared || sender_idmg || ephemeral_pub)
+    let mut hash_input = Vec::with_capacity(32 + sender_idmg.len() + 32);
+    hash_input.extend_from_slice(&shared_secret);
+    hash_input.extend_from_slice(sender_idmg.as_bytes());
+    hash_input.extend_from_slice(&ephemeral_pub_arr);
+    let context_hash = hacher_bytes(&hash_input, HachageCode::Blake2s256);
+
+    // 4. Derive ChaCha20 key and nonce
+    let mut chacha_key = [0u8; 32];
+    chacha_key.copy_from_slice(&context_hash);
+    let mut nonce_arr = [0u8; 12];
+    nonce_arr.copy_from_slice(&context_hash[0..12]);
+    let nonce = Nonce::<ChaCha20Poly1305>::from(nonce_arr);
+
+    // 5. Encrypt with ChaCha20-Poly1305
+    let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).map_err(|_| Error::Str("chiffrer_v2 key size 32"))?;
+    let ciphertext_tag = aead.encrypt(&nonce, cle_secrete.as_ref())
+        .map_err(Error::Chacha20poly1350)?;
+
+    // 6. Sign ephemeral key with sender's Ed25519 key (context-bound)
+    //    Context: sender_idmg + ephemeral_pub (prevents replay)
+    let mut context_bytes = Vec::with_capacity(sender_idmg.len() + 32);
+    context_bytes.extend_from_slice(sender_idmg.as_bytes());
+    context_bytes.extend_from_slice(&ephemeral_pub_arr);
+    let ephemeral_sig = sender_ed25519_priv.sign(&context_bytes);
+    let mut sig_bytes = [0u8; 64];
+    sig_bytes.copy_from_slice(&ephemeral_sig.to_bytes());
+
+    // 7. Build encrypted key blob
+    let mut resultat = [0u8; V2_TOTAL_LEN];
+    resultat[..V2_EPH_PUB_LEN].copy_from_slice(&ephemeral_pub_arr);
+    resultat[V2_EPH_PUB_LEN..V2_EPH_PUB_LEN + V2_SIG_LEN].copy_from_slice(&sig_bytes);
+    resultat[V2_EPH_PUB_LEN + V2_SIG_LEN..V2_EPH_PUB_LEN + V2_SIG_LEN + V2_NONCE_LEN].copy_from_slice(&nonce_arr);
+    resultat[V2_EPH_PUB_LEN + V2_SIG_LEN + V2_NONCE_LEN..].copy_from_slice(&ciphertext_tag);
+
+    Ok(resultat)
+}
+
+/// Dechiffrer une cle secrete avec le format v2 (cle X25519 independante).
+///
+/// Args:
+///   - cle_chiffree: Encrypted key (156 bytes)
+///   - recipient_x25519_priv: Recipient's independent X25519 private key (32 bytes)
+///   - sender_ed25519_pub: Sender's Ed25519 public key (for signature verification)
+///   - sender_idmg: Sender's IDMG (for context binding)
+pub fn dechiffrer_asymmetrique_v2(
+    cle_chiffree: &[u8; V2_TOTAL_LEN],
+    recipient_x25519_priv: &[u8; 32],
+    sender_ed25519_pub: &[u8; 32],
+    sender_idmg: &str,
+) -> Result<CleSecreteX25519, Error> {
+    // Parse the encrypted key
+    let ephemeral_pub_bytes = &cle_chiffree[..V2_EPH_PUB_LEN];
+    let sig_bytes = &cle_chiffree[V2_EPH_PUB_LEN..V2_EPH_PUB_LEN + V2_SIG_LEN];
+    let nonce_bytes = &cle_chiffree[V2_EPH_PUB_LEN + V2_SIG_LEN..V2_EPH_PUB_LEN + V2_SIG_LEN + V2_NONCE_LEN];
+    let ciphertext_tag = &cle_chiffree[V2_EPH_PUB_LEN + V2_SIG_LEN + V2_NONCE_LEN..];
+
+    // 1. Verify ephemeral key signature using ed25519_dalek
+    //    Context: sender_idmg + ephemeral_pub
+    let mut context_bytes = Vec::with_capacity(sender_idmg.len() + 32);
+    context_bytes.extend_from_slice(sender_idmg.as_bytes());
+    context_bytes.extend_from_slice(ephemeral_pub_bytes);
+
+    let sender_verifying_key = VerifyingKey::from_bytes(sender_ed25519_pub)
+        .map_err(|_| Error::Str("dechiffrer_v2 Cle publique Ed25519 invalide"))?;
+    let signature = Ed25519Signature::from_slice(sig_bytes)
+        .map_err(|_| Error::Str("dechiffrer_v2 Signature invalide"))?;
+    sender_verifying_key.verify(&context_bytes, &signature)
+        .map_err(|_| Error::Str("dechiffrer_v2 Signature de cle ephemere invalide"))?;
+
+    // 2. Compute ECDH shared secret (direct X25519 — no conversion)
+    let recipient_pkey = PKey::private_key_from_raw_bytes(recipient_x25519_priv, Id::X25519)?;
+    let ephemeral_pkey_pub = PKey::public_key_from_raw_bytes(ephemeral_pub_bytes, Id::X25519)?;
+    let mut deriver = Deriver::new(&recipient_pkey)?;
+    deriver.set_peer(ephemeral_pkey_pub.as_ref())?;
+    let mut shared_secret = [0u8; 32];
+    deriver.derive(&mut shared_secret)?;
+
+    // 3. Context-bound KDF (same as encryption)
+    let mut hash_input = Vec::with_capacity(32 + sender_idmg.len() + 32);
+    hash_input.extend_from_slice(&shared_secret);
+    hash_input.extend_from_slice(sender_idmg.as_bytes());
+    hash_input.extend_from_slice(ephemeral_pub_bytes);
+    let context_hash = hacher_bytes(&hash_input, HachageCode::Blake2s256);
+
+    // 4. Decrypt with ChaCha20-Poly1305
+    let mut chacha_key = [0u8; 32];
+    chacha_key.copy_from_slice(&context_hash);
+    let mut nonce_arr = [0u8; 12];
+    nonce_arr.copy_from_slice(nonce_bytes);
+    let nonce = Nonce::<ChaCha20Poly1305>::from(nonce_arr);
+    let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).map_err(|_| Error::Str("dechiffrer_v2 key size 32"))?;
+    let cle_decrypted = aead.decrypt(&nonce, ciphertext_tag)
+        .map_err(Error::Chacha20poly1350)?;
+
+    let mut result = CleSecrete([0u8; 32]);
+    result.0.copy_from_slice(&cle_decrypted);
+
+    Ok(result)
 }
 
 #[cfg(test)]

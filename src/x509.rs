@@ -23,6 +23,9 @@ use x509_parser::parse_x509_certificate;
 use crate::hachages::HachageCode;
 use crate::securite::Securite;
 
+#[cfg(all(feature = "openssl", feature = "dryoc", feature = "x25519"))]
+use crate::x25519::convertir_private_ed25519_to_x25519;
+
 // OID des extensions x509v3 de MilleGrille
 const OID_EXCHANGES: &str = "1.2.3.4.0";
 const OID_ROLES: &str = "1.2.3.4.1";
@@ -30,6 +33,7 @@ const OID_DOMAINES: &str = "1.2.3.4.2";
 const OID_USERID: &str = "1.2.3.4.3";
 const OID_DELEGATION_GLOBALE: &str = "1.2.3.4.4";
 const OID_DELEGATION_DOMAINES: &str = "1.2.3.4.5";
+const OID_ENCRYPTION_KEY: &str = "1.2.3.4.7";
 
 #[inline]
 pub fn charger_csr(pem: &str) -> Result<X509Req, ErrorStack> {
@@ -246,6 +250,13 @@ impl EnveloppeCertificat {
         }
     }
 
+    /// Get the independent X25519 public key from the certificate extension.
+    /// Returns None for legacy certificates (without the extension).
+    pub fn get_x25519_encryption_key(&self) -> Result<Option<[u8; 32]>, Error> {
+        let ext = self.extensions()?;
+        Ok(ext.encryption_key_x25519)
+    }
+
     pub fn ca_pem(&self) -> Result<Option<String>, Error> {
         match &self.millegrille {
             Some(inner) => {
@@ -335,6 +346,8 @@ pub struct EnveloppePrivee {
     pub chaine_pem: Vec<String>,
     pub ca_pem: String,
     pub cle_privee_pem: String,
+    /// Optional independent X25519 private key for v2 encryption (not derived from Ed25519).
+    pub cle_x25519_privee: Option<PKey<Private>>,
 }
 
 impl EnveloppePrivee {
@@ -346,11 +359,12 @@ impl EnveloppePrivee {
         chaine_pem: Vec<String>,
         ca_pem: String,
         cle_privee_pem: String,
+        cle_x25519_privee: Option<PKey<Private>>,
     ) -> Self {
         Self {
             enveloppe_pub: Arc::new(enveloppe_pub),
             enveloppe_ca: Arc::new(enveloppe_ca),
-            cle_privee, chaine_pem, ca_pem, cle_privee_pem
+            cle_privee, chaine_pem, ca_pem, cle_privee_pem, cle_x25519_privee
         }
     }
 
@@ -380,7 +394,8 @@ impl EnveloppePrivee {
         let enveloppe = EnveloppePrivee {
             enveloppe_pub: Arc::new(enveloppe_pub),
             enveloppe_ca: Arc::new(enveloppe_ca),
-            cle_privee, chaine_pem, ca_pem: ca, cle_privee_pem: key
+            cle_privee, chaine_pem, ca_pem: ca, cle_privee_pem: key,
+            cle_x25519_privee: None,
         };
 
         // Verifier que le CA, cert et cle privee correspondent. Lance une Err au besoin.
@@ -436,6 +451,7 @@ impl EnveloppePrivee {
             chaine_pem,
             ca_pem: ca_str,
             cle_privee_pem: key_cert_str.to_string(),
+            cle_x25519_privee: None,
         };
 
         // Verifier que le CA, cert et cle privee correspondent.
@@ -489,6 +505,53 @@ impl EnveloppePrivee {
         Ok(calculer_fingerprint_pk(&pk)?)
     }
 
+    // ---- X25519 independent key support (v2 encryption) ----
+
+    /// Create a new EnveloppePrivee with an independent X25519 private key.
+    pub fn with_x25519_key(mut self, cle_x25519_privee: PKey<Private>) -> Self {
+        self.cle_x25519_privee = Some(cle_x25519_privee);
+        self
+    }
+
+    /// Load an EnveloppePrivee and attach an X25519 key loaded from a separate PEM string.
+    pub fn from_str_with_x25519<C, K, A, X>(cert: C, key: K, ca: A, x25519_pem: X) -> Result<Self, Error>
+    where C: AsRef<str>, K: ToString, A: ToString, X: AsRef<[u8]> {
+        let enveloppe = Self::from_str(cert, key, ca)?;
+        let cle_x25519 = PKey::private_key_from_pem(x25519_pem.as_ref())
+            .map_err(|e| Error::String(format!("EnveloppePrivee from_str_with_x25519 Erreur chargement cle X25519 : {:?}", e)))?;
+        Ok(enveloppe.with_x25519_key(cle_x25519))
+    }
+
+    /// Load an EnveloppePrivee and attach an X25519 key loaded from a separate PEM file.
+    pub fn from_files_with_x25519(cert: &PathBuf, key: &PathBuf, ca: &PathBuf, x25519_path: &PathBuf) -> Result<Self, Error> {
+        let enveloppe = Self::from_files(cert, key, ca)?;
+        let x25519_pem = read_to_string(x25519_path)
+            .map_err(|e| Error::String(format!("EnveloppePrivee from_files_with_x25519 Erreur lecture fichier X25519 : {:?}", e)))?;
+        let cle_x25519 = PKey::private_key_from_pem(x25519_pem.as_bytes())
+            .map_err(|e| Error::String(format!("EnveloppePrivee from_files_with_x25519 Erreur chargement cle X25519 : {:?}", e)))?;
+        Ok(enveloppe.with_x25519_key(cle_x25519))
+    }
+
+    /// Get the independent X25519 private key, or derive one from Ed25519 for legacy compatibility.
+    pub fn get_x25519_private_key(&self) -> Result<PKey<Private>, Error> {
+        // Return independent X25519 private key if available (v2)
+        if let Some(ref x25519) = self.cle_x25519_privee {
+            return Ok(x25519.clone());
+        }
+
+        // Legacy: derive from Ed25519 private key (v1)
+        convertir_private_ed25519_to_x25519(&self.cle_privee)
+    }
+
+    /// Export the X25519 private key as PKCS#8 PEM (for saving to MODULE.xkey.pem).
+    pub fn export_x25519_pem(&self) -> Result<String, Error> {
+        let x25519_key = self.get_x25519_private_key()?;
+        let pem = x25519_key.private_key_to_pem_pkcs8()
+            .map_err(|e| Error::Openssl(e))?;
+        let pem_str = String::from_utf8(pem)
+            .map_err(|e| Error::String(format!("Export X25519 PEM encodage UTF-8 : {:?}", e)))?;
+        Ok(pem_str)
+    }
 }
 
 impl Debug for EnveloppePrivee {
@@ -543,6 +606,7 @@ fn parse_x509(cert: &[u8]) -> Result<ExtensionsMilleGrille, Error> {
     let mut user_id = None;
     let mut delegation_globale = None;
     let mut delegation_domaines = None;
+    let mut encryption_key_x25519: Option<[u8; 32]> = None;
     let mut is_ca = false;
 
     for ext in extensions {
@@ -554,6 +618,14 @@ fn parse_x509(cert: &[u8]) -> Result<ExtensionsMilleGrille, Error> {
             OID_USERID => { user_id = Some(String::from_utf8(ext.value.to_vec()).expect("Erreur extraction user_id")) },
             OID_DELEGATION_GLOBALE => { delegation_globale = Some(String::from_utf8(ext.value.to_vec()).expect("Erreur extraction delegation_globale")) },
             OID_DELEGATION_DOMAINES => { delegation_domaines = Some(extraire_vec_strings(ext.value).expect("Erreur extraction delegation_domaines")) },
+            OID_ENCRYPTION_KEY => {
+                // Parse X25519 encryption key extension: [version: 1 byte][x25519_public: 32 bytes]
+                if ext.value.len() == 33 && ext.value[0] == 1 {
+                    let mut key_bytes = [0u8; 32];
+                    key_bytes.copy_from_slice(&ext.value[1..33]);
+                    encryption_key_x25519 = Some(key_bytes);
+                }
+            },
             _ => (), // Inconnu
         }
     }
@@ -564,7 +636,10 @@ fn parse_x509(cert: &[u8]) -> Result<ExtensionsMilleGrille, Error> {
     }
     debug!("basicConstraints is_ca = {}", is_ca);
 
-    Ok(ExtensionsMilleGrille {exchanges, roles, domaines, user_id, delegation_globale, delegation_domaines, is_ca})
+    Ok(ExtensionsMilleGrille {
+        exchanges, roles, domaines, user_id, delegation_globale,
+        delegation_domaines, encryption_key_x25519, is_ca
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -575,6 +650,9 @@ pub struct ExtensionsMilleGrille {
     pub user_id: Option<String>,
     pub delegation_globale: Option<String>,
     pub delegation_domaines: Option<Vec<String>>,
+    /// X25519 public key for encryption (independent key, not derived from Ed25519).
+    /// Format: [version: 1 byte][x25519_public: 32 bytes]
+    pub encryption_key_x25519: Option<[u8; 32]>,
     /// basicConstraints CA flag extracted from the X.509 extension.
     pub is_ca: bool,
 }
