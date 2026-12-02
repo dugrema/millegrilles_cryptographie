@@ -17,6 +17,10 @@ pub mod x509;
 pub mod x509_store;
 #[cfg(all(feature = "openssl", feature = "dryoc", feature = "x25519"))]
 pub mod x25519;
+#[cfg(all(feature = "openssl", feature = "kem"))]
+pub mod kem;
+#[cfg(all(feature = "alloc", feature = "kem"))]
+pub mod cle_entree;
 #[cfg(all(feature = "chiffrage"))]
 pub mod chiffrage_mgs4;
 #[cfg(all(feature = "chiffrage"))]

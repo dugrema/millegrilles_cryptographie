@@ -11,7 +11,9 @@ optional-defaults = ['alloc', 'hex/default', 'base64/default', 'multibase/defaul
 # High-level features
 x509 = ['openssl', 'x509-parser', 'optional-defaults']
 x25519 = ['openssl', 'dryoc', 'optional-defaults']
-chiffrage = ['alloc', 'x509', 'rand', 'x25519', 'zeroize', 'flate2']
+# ML-KEM (FIPS 203) via OpenSSL EVP KEM FFI (requires OpenSSL 3.5+ at runtime)
+kem = ['openssl', 'openssl-sys', 'foreign-types']
+chiffrage = ['alloc', 'x509', 'rand', 'x25519', 'kem', 'zeroize', 'flate2']
 
 [dependencies]
 heapless = { version = "0.9.3", features = ["serde"] }
@@ -34,6 +36,8 @@ sha2 = { version = "0.11.1", default-features = false }
 
 # openssl (x509)
 openssl = { version = "0.10.82", features = ["vendored"], optional = true }
+openssl-sys = { version = "0.9", optional = true }
+foreign-types = { version = "0.3", optional = true }
 
 # Encryption
 rand = { version = "0.10.4", optional = true }
@@ -47,3 +51,7 @@ ed25519-dalek = { version = "3.0.0", default-features = false }
 
 # x509
 x509-parser = { version = "0.18.1", optional = true }
+
+[[test]]
+name = "interop_openssl_cli"
+required-features = ["chiffrage"]

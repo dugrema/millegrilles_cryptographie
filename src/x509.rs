@@ -12,19 +12,16 @@ use ed25519_dalek::{SecretKey, SigningKey};
 use tracing::debug;
 use multibase::{Base, encode};
 use multihash::Multihash;
-use openssl::asn1::Asn1TimeRef;
+use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1TimeRef};
 use openssl::error::ErrorStack;
 use openssl::nid::Nid;
-use openssl::pkey::{PKey, Private, Public};
+use openssl::pkey::{KeyType, PKey, Private, Public};
 use openssl::stack::Stack;
-use openssl::x509::{X509, X509Ref, X509Req, X509ReqRef};
+use openssl::x509::{X509, X509Extension, X509Ref, X509Req, X509ReqRef};
 use x509_parser::parse_x509_certificate;
 
 use crate::hachages::HachageCode;
 use crate::securite::Securite;
-
-#[cfg(all(feature = "openssl", feature = "dryoc", feature = "x25519"))]
-use crate::x25519::convertir_private_ed25519_to_x25519;
 
 // OID des extensions x509v3 de MilleGrille
 const OID_EXCHANGES: &str = "1.2.3.4.0";
@@ -33,7 +30,285 @@ const OID_DOMAINES: &str = "1.2.3.4.2";
 const OID_USERID: &str = "1.2.3.4.3";
 const OID_DELEGATION_GLOBALE: &str = "1.2.3.4.4";
 const OID_DELEGATION_DOMAINES: &str = "1.2.3.4.5";
-const OID_ENCRYPTION_KEY: &str = "1.2.3.4.7";
+/// X-Key (classical KEM), docs/pqc_design.md §7.1/§7.2. Payload: [algo: 1 octet][public key].
+const OID_X_KEY: &str = "1.2.3.4.6";
+/// X-PQC-Key (quantum KEM), docs/pqc_design.md §7.1/§7.2. Payload: [algo: 1 octet][public key].
+/// NOTE: l'ancienne utilisation prototype de 1.2.3.4.7 (version octet + X25519 32 octets)
+/// est remplacee — aucun certificat emis ne l'utilise (D-011).
+const OID_X_PQC_KEY: &str = "1.2.3.4.7";
+
+// ---------------------------------------------------------------------------
+// Cle KEM portees par les extensions X-Key / X-PQC-Key (§7.2)
+// ---------------------------------------------------------------------------
+
+/// Algorithme KEM classique, code au 1er octet de l'extension X-Key (§7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlgoCleX {
+    X25519,
+    /// Exception : X448 n'est utilise que pour les cles de secours (backup),
+    /// le cas de base des entites est X25519 (D-012).
+    X448,
+}
+
+impl AlgoCleX {
+    pub fn code(&self) -> u8 {
+        match self {
+            AlgoCleX::X25519 => 0x01,
+            AlgoCleX::X448 => 0x02,
+        }
+    }
+
+    pub fn depuis_code(code: u8) -> Option<Self> {
+        match code {
+            0x01 => Some(AlgoCleX::X25519),
+            0x02 => Some(AlgoCleX::X448),
+            _ => None,
+        }
+    }
+
+    pub fn nom(&self) -> &'static str {
+        match self {
+            AlgoCleX::X25519 => "x25519",
+            AlgoCleX::X448 => "x448",
+        }
+    }
+
+    pub fn pub_len(&self) -> usize {
+        match self {
+            AlgoCleX::X25519 => 32,
+            AlgoCleX::X448 => 56,
+        }
+    }
+
+    /// Valide et emballe des octets bruts dans un `ClePubliqueX`.
+    pub fn let_key(&self, bytes: Vec<u8>) -> Result<ClePubliqueX, Error> {
+        ClePubliqueX::new(*self, bytes)
+    }
+}
+
+/// Cle publique classique portee par l'extension X-Key (OID 1.2.3.4.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClePubliqueX {
+    pub algo: AlgoCleX,
+    /// Raw public key bytes (32 octets X25519, 56 octets X448).
+    pub bytes: Vec<u8>,
+}
+
+impl ClePubliqueX {
+    pub fn new(algo: AlgoCleX, bytes: Vec<u8>) -> Result<Self, Error> {
+        if bytes.len() != algo.pub_len() {
+            return Err(Error::String(format!(
+                "ClePubliqueX: cle {} de {} octets au lieu de {}",
+                algo.nom(), bytes.len(), algo.pub_len()
+            )));
+        }
+        Ok(Self { algo, bytes })
+    }
+
+    /// Valeur brute de l'extension : [algo: 1 octet][public key].
+    pub fn valeur_extension(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(1 + self.bytes.len());
+        v.push(self.algo.code());
+        v.extend_from_slice(&self.bytes);
+        v
+    }
+
+    /// Extension X509 prete a empiler (non critique).
+    pub fn extension_x509(&self) -> Result<X509Extension, ErrorStack> {
+        extension_x509_donnees(OID_X_KEY, &self.valeur_extension())
+    }
+}
+
+/// Algorithme KEM post-quantique, code au 1er octet de l'extension X-PQC-Key (§7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlgoClePQ {
+    Mlkem512,
+    Mlkem768,
+    Mlkem1024,
+}
+
+impl AlgoClePQ {
+    pub fn code(&self) -> u8 {
+        match self {
+            AlgoClePQ::Mlkem512 => 0x01,
+            AlgoClePQ::Mlkem768 => 0x02,
+            AlgoClePQ::Mlkem1024 => 0x03,
+        }
+    }
+
+    pub fn depuis_code(code: u8) -> Option<Self> {
+        match code {
+            0x01 => Some(AlgoClePQ::Mlkem512),
+            0x02 => Some(AlgoClePQ::Mlkem768),
+            0x03 => Some(AlgoClePQ::Mlkem1024),
+            _ => None,
+        }
+    }
+
+    pub fn nom(&self) -> &'static str {
+        match self {
+            AlgoClePQ::Mlkem512 => "mlkem-512",
+            AlgoClePQ::Mlkem768 => "mlkem-768",
+            AlgoClePQ::Mlkem1024 => "mlkem-1024",
+        }
+    }
+
+    /// Taille de la cle publique brute (octets) — FIPS 203.
+    pub fn pub_len(&self) -> usize {
+        match self {
+            AlgoClePQ::Mlkem512 => 800,
+            AlgoClePQ::Mlkem768 => 1184,
+            AlgoClePQ::Mlkem1024 => 1568,
+        }
+    }
+
+    /// Valide et emballe des octets bruts dans un `ClePubliquePQ`.
+    pub fn let_key(&self, bytes: Vec<u8>) -> Result<ClePubliquePQ, Error> {
+        ClePubliquePQ::new(*self, bytes)
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    pub fn vers_param_kem(&self) -> crate::kem::MlkemParam {
+        match self {
+            AlgoClePQ::Mlkem512 => crate::kem::MlkemParam::Mlkem512,
+            AlgoClePQ::Mlkem768 => crate::kem::MlkemParam::Mlkem768,
+            AlgoClePQ::Mlkem1024 => crate::kem::MlkemParam::Mlkem1024,
+        }
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    pub fn depuis_param_kem(param: crate::kem::MlkemParam) -> Self {
+        match param {
+            crate::kem::MlkemParam::Mlkem512 => AlgoClePQ::Mlkem512,
+            crate::kem::MlkemParam::Mlkem768 => AlgoClePQ::Mlkem768,
+            crate::kem::MlkemParam::Mlkem1024 => AlgoClePQ::Mlkem1024,
+        }
+    }
+}
+
+/// Enveloppe d'une cle privee de chiffrement classique (X25519 ou X448).
+///
+/// Detecte automatiquement l'algorithme a partir du PEM charge.
+/// Cette enumeration permet de traiter uniformement X25519 et X448 sans
+/// coder en dur le type de la cle dans `EnveloppePrivee`.
+#[derive(Clone, Debug)]
+pub struct PrivateKeyEncryptionKey {
+    pub algo: AlgoCleX,
+    pub key: PKey<Private>,
+}
+
+impl PrivateKeyEncryptionKey {
+    /// Parse un PEM et detecte automatiquement X25519 ou X448.
+    /// Lance une erreur si la cle n'est pas une cle ECDH valide.
+    pub fn depuis_pem(pem: &str) -> Result<Self, Error> {
+        let pkey = PKey::private_key_from_pem(pem.as_bytes())
+            .map_err(|e| Error::String(format!("PrivateKeyEncryptionKey: echec du chargement PEM : {:?}", e)))?;
+
+        let algo = match pkey.id() {
+            openssl::pkey::Id::X25519 => AlgoCleX::X25519,
+            openssl::pkey::Id::X448 => AlgoCleX::X448,
+            _ => {
+                // Fallback: essayer is_a pour les cles chargees via fournisseur.
+                if pkey.is_a(openssl::pkey::KeyType::X25519) {
+                    AlgoCleX::X25519
+                } else if pkey.is_a(openssl::pkey::KeyType::X448) {
+                    AlgoCleX::X448
+                } else {
+                    return Err(Error::String(format!(
+                        "PrivateKeyEncryptionKey: cle PEM inattendue (id={:?})",
+                        pkey.id()
+                    )));
+                }
+            }
+        };
+
+        Ok(Self { algo, key: pkey })
+    }
+
+    /// Verifie que la cle correspond a un algorithme attendu.
+    pub fn verifie_algo(&self, attendu: AlgoCleX) -> bool {
+        self.algo == attendu
+    }
+}
+
+/// Enveloppe d'une cle privee post-quantique (ML-KEM 512/768/1024).
+///
+/// Detecte automatiquement la taille du parametre a partir du PEM charge.
+#[derive(Clone, Debug)]
+pub struct PrivateKeyPostQuantumEncryptionKey {
+    pub algo: AlgoClePQ,
+    pub key: PKey<Private>,
+}
+
+impl PrivateKeyPostQuantumEncryptionKey {
+    /// Parse un PEM et detecte automatiquement ML-KEM-512/768/1024.
+    pub fn depuis_pem(pem: &str) -> Result<Self, Error> {
+        let pkey = PKey::private_key_from_pem(pem.as_bytes())
+            .map_err(|e| Error::String(format!("PrivateKeyPostQuantumEncryptionKey: echec du chargement PEM : {:?}", e)))?;
+
+        let algo = if pkey.is_a(openssl::pkey::KeyType::ML_KEM_512) {
+            AlgoClePQ::Mlkem512
+        } else if pkey.is_a(openssl::pkey::KeyType::ML_KEM_768) {
+            AlgoClePQ::Mlkem768
+        } else if pkey.is_a(openssl::pkey::KeyType::ML_KEM_1024) {
+            AlgoClePQ::Mlkem1024
+        } else {
+            return Err(Error::String(format!(
+                "PrivateKeyPostQuantumEncryptionKey: cle PEM inattendue (id={:?})",
+                pkey.id()
+            )));
+        };
+
+        Ok(Self { algo, key: pkey })
+    }
+
+    /// Convertit vers le parametre KEM de la module kem.
+    #[cfg(feature = "kem")]
+    pub fn vers_param_kem(&self) -> crate::kem::MlkemParam {
+        self.algo.vers_param_kem()
+    }
+}
+
+/// Cle publique post-quantique portee par l'extension X-PQC-Key (OID 1.2.3.4.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClePubliquePQ {
+    pub algo: AlgoClePQ,
+    /// Raw ML-KEM public key bytes (800 / 1184 / 1568).
+    pub bytes: Vec<u8>,
+}
+
+impl ClePubliquePQ {
+    pub fn new(algo: AlgoClePQ, bytes: Vec<u8>) -> Result<Self, Error> {
+        if bytes.len() != algo.pub_len() {
+            return Err(Error::String(format!(
+                "ClePubliquePQ: cle {} de {} octets au lieu de {}",
+                algo.nom(), bytes.len(), algo.pub_len()
+            )));
+        }
+        Ok(Self { algo, bytes })
+    }
+
+    /// Valeur brute de l'extension : [algo: 1 octet][public key].
+    pub fn valeur_extension(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(1 + self.bytes.len());
+        v.push(self.algo.code());
+        v.extend_from_slice(&self.bytes);
+        v
+    }
+
+    /// Extension X509 prete a empiler (non critique).
+    pub fn extension_x509(&self) -> Result<X509Extension, ErrorStack> {
+        extension_x509_donnees(OID_X_PQC_KEY, &self.valeur_extension())
+    }
+}
+
+/// Construit une extension x509v3 custom dont la valeur interne est exactement
+/// `donnees` (octet string DER de [algo octet || cle]).
+pub fn extension_x509_donnees(oid: &str, donnees: &[u8]) -> Result<X509Extension, ErrorStack> {
+    let obj = Asn1Object::from_str(oid)?;
+    let contents = Asn1OctetString::new_from_bytes(donnees)?;
+    X509Extension::new_from_der(&obj, false, &contents)
+}
 
 #[inline]
 pub fn charger_csr(pem: &str) -> Result<X509Req, ErrorStack> {
@@ -250,11 +525,18 @@ impl EnveloppeCertificat {
         }
     }
 
-    /// Get the independent X25519 public key from the certificate extension.
-    /// Returns None for legacy certificates (without the extension).
-    pub fn get_x25519_encryption_key(&self) -> Result<Option<[u8; 32]>, Error> {
+    /// Get the classical KEM public key (X-Key, OID 1.2.3.4.6) from the certificate.
+    /// Returns None for certificates issued before V2 (without the extension).
+    pub fn get_x_key(&self) -> Result<Option<ClePubliqueX>, Error> {
         let ext = self.extensions()?;
-        Ok(ext.encryption_key_x25519)
+        Ok(ext.x_key)
+    }
+
+    /// Get the post-quantum KEM public key (X-PQC-Key, OID 1.2.3.4.7) from the certificate.
+    /// Returns None for classical-only entities.
+    pub fn get_x_pqc_key(&self) -> Result<Option<ClePubliquePQ>, Error> {
+        let ext = self.extensions()?;
+        Ok(ext.x_pqc_key)
     }
 
     pub fn ca_pem(&self) -> Result<Option<String>, Error> {
@@ -337,17 +619,24 @@ impl Debug for EnveloppeCertificat {
     }
 }
 
-/// Enveloppe avec cle pour cle et certificat combine
+/// Enveloppe avec cle pour cle et certificat combine.
+///
+/// `cle_privee` holds the Ed25519 signing key.
+/// `private_encryption_key` holds the classical KEM private key (X25519 or X448),
+/// auto-detected from the PEM — **mandatory** (D-014).
+/// `private_post_quantum_encryption_key` holds the PQC KEM private key
+/// (ML-KEM-512/768/1024), auto-detected from PEM; optional until hybrid V2
+/// decryption is wired up.
 #[derive(Clone)]
 pub struct EnveloppePrivee {
     pub enveloppe_pub: Arc<EnveloppeCertificat>,
     pub enveloppe_ca: Arc<EnveloppeCertificat>,
     pub cle_privee: PKey<Private>,
+    pub private_encryption_key: PrivateKeyEncryptionKey,
     pub chaine_pem: Vec<String>,
     pub ca_pem: String,
     pub cle_privee_pem: String,
-    /// Optional independent X25519 private key for v2 encryption (not derived from Ed25519).
-    pub cle_x25519_privee: Option<PKey<Private>>,
+    pub private_post_quantum_encryption_key: Option<PrivateKeyPostQuantumEncryptionKey>,
 }
 
 impl EnveloppePrivee {
@@ -356,24 +645,26 @@ impl EnveloppePrivee {
         enveloppe_pub: EnveloppeCertificat,
         enveloppe_ca: EnveloppeCertificat,
         cle_privee: PKey<Private>,
+        private_encryption_key: PrivateKeyEncryptionKey,
         chaine_pem: Vec<String>,
         ca_pem: String,
         cle_privee_pem: String,
-        cle_x25519_privee: Option<PKey<Private>>,
+        private_post_quantum_encryption_key: Option<PrivateKeyPostQuantumEncryptionKey>,
     ) -> Self {
         Self {
             enveloppe_pub: Arc::new(enveloppe_pub),
             enveloppe_ca: Arc::new(enveloppe_ca),
-            cle_privee, chaine_pem, ca_pem, cle_privee_pem, cle_x25519_privee
+            cle_privee, private_encryption_key, chaine_pem, ca_pem, cle_privee_pem, private_post_quantum_encryption_key
         }
     }
 
-    pub fn from_str<C,K,A>(cert: C, key: K, ca: A) -> Result<Self, Error>
+    pub fn from_str<C,K,A>(cert: C, key: K, ca: A, x25519_key: &str, mlkem_key: Option<&str>) -> Result<Self, Error>
         where C: AsRef<str>, K: ToString, A: ToString
     {
         let cert = cert.as_ref();
         let key = key.to_string();
         let ca = ca.to_string();
+        let x25519_pem = x25519_key.to_string();
 
         debug!("EnveloppePrivee.from_str cert\n{}\nca\n{}", cert, ca);
 
@@ -383,19 +674,27 @@ impl EnveloppePrivee {
         };
         let cle_privee: PKey<Private> = match PKey::private_key_from_pem(key.as_bytes()) {
             Ok(inner) => inner,
-            Err(e) => Err(Error::String(format!("EnveloppePrivee from_str Erreur try_from cert : {:?}", e)))?
+            Err(e) => Err(Error::String(format!("EnveloppePrivee from_str Erreur try_from key : {:?}", e)))?
         };
         let enveloppe_ca = match EnveloppeCertificat::try_from(ca.as_str()) {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_str Erreur try_from ca : {:?}", e)))?
         };
 
+        // Classical encryption key: auto-detect X25519 or X448 from PEM (mandatory)
+        let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&x25519_pem)?;
+
+        // PQC encryption key: optional, auto-detect ML-KEM variant
+        let private_post_quantum_encryption_key = mlkem_key
+            .map(|pem| PrivateKeyPostQuantumEncryptionKey::depuis_pem(pem))
+            .transpose()?;
+
         let chaine_pem = enveloppe_pub.chaine_pem()?;
         let enveloppe = EnveloppePrivee {
             enveloppe_pub: Arc::new(enveloppe_pub),
             enveloppe_ca: Arc::new(enveloppe_ca),
-            cle_privee, chaine_pem, ca_pem: ca, cle_privee_pem: key,
-            cle_x25519_privee: None,
+            cle_privee, private_encryption_key, chaine_pem, ca_pem: ca, cle_privee_pem: key,
+            private_post_quantum_encryption_key,
         };
 
         // Verifier que le CA, cert et cle privee correspondent. Lance une Err au besoin.
@@ -404,7 +703,7 @@ impl EnveloppePrivee {
         Ok(enveloppe)
     }
 
-    pub fn from_files(cert: &PathBuf, key: &PathBuf, ca: &PathBuf) -> Result<Self, Error> {
+    pub fn from_files(cert: &PathBuf, key: &PathBuf, ca: &PathBuf, x25519_key: &PathBuf, mlkem_key: Option<&Path>) -> Result<Self, Error> {
         let chaine_pem_string = match read_to_string(cert) {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files Erreur read_to_string cert : {:?}", e)))?
@@ -417,16 +716,23 @@ impl EnveloppePrivee {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files Erreur read_to_string ca : {:?}", e)))?
         };
-        EnveloppePrivee::from_str(chaine_pem_string, cle_privee_pem, ca_pem)
+        let x25519_pem = match read_to_string(x25519_key) {
+            Ok(inner) => inner,
+            Err(e) => Err(Error::String(format!("EnveloppePrivee from_files Erreur read_to_string x25519 key : {:?}", e)))?
+        };
+        let mlkem_pem = mlkem_key.and_then(|p| read_to_string(p).ok());
+
+        EnveloppePrivee::from_str(chaine_pem_string, cle_privee_pem, ca_pem, &x25519_pem, mlkem_pem.as_deref())
     }
 
-    pub fn from_str_combined<K, A>(key_cert: K, ca: A) -> Result<Self, Error>
+    pub fn from_str_combined<K, A>(key_cert: K, ca: A, x25519_key: &str, mlkem_key: Option<&str>) -> Result<Self, Error>
     where
         K: AsRef<str>,
         A: ToString,
     {
         let key_cert_str = key_cert.as_ref();
         let ca_str = ca.to_string();
+        let x25519_pem = x25519_key.to_string();
 
         debug!("EnveloppePrivee.from_str_combined key_cert\nca\n{}", ca_str);
 
@@ -443,15 +749,23 @@ impl EnveloppePrivee {
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_str_combined Erreur try_from ca : {:?}", e)))?
         };
 
+        // Classical encryption key: auto-detect X25519 or X448 from PEM (mandatory)
+        let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&x25519_pem)?;
+
+        // PQC encryption key: optional, auto-detect
+        let private_post_quantum_encryption_key = mlkem_key
+            .map(|pem| PrivateKeyPostQuantumEncryptionKey::depuis_pem(pem))
+            .transpose()?;
+
         let chaine_pem = enveloppe_pub.chaine_pem()?;
         let enveloppe = EnveloppePrivee {
             enveloppe_pub: Arc::new(enveloppe_pub),
             enveloppe_ca: Arc::new(enveloppe_ca),
-            cle_privee,
+            cle_privee, private_encryption_key,
             chaine_pem,
             ca_pem: ca_str,
             cle_privee_pem: key_cert_str.to_string(),
-            cle_x25519_privee: None,
+            private_post_quantum_encryption_key,
         };
 
         // Verifier que le CA, cert et cle privee correspondent.
@@ -460,7 +774,7 @@ impl EnveloppePrivee {
         Ok(enveloppe)
     }
 
-    pub fn from_files_combined(key_cert: &PathBuf, ca: &PathBuf) -> Result<Self, Error> {
+    pub fn from_files_combined(key_cert: &PathBuf, ca: &PathBuf, x25519_key: &PathBuf, mlkem_key: Option<&Path>) -> Result<Self, Error> {
         let key_cert_str = match read_to_string(key_cert) {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files_combined Erreur read_to_string key_cert : {:?}", e)))?
@@ -469,7 +783,13 @@ impl EnveloppePrivee {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files_combined Erreur read_to_string ca : {:?}", e)))?
         };
-        EnveloppePrivee::from_str_combined(key_cert_str, ca_pem)
+        let x25519_pem = match read_to_string(x25519_key) {
+            Ok(inner) => inner,
+            Err(e) => Err(Error::String(format!("EnveloppePrivee from_files_combined Erreur read_to_string x25519 key : {:?}", e)))?
+        };
+        let mlkem_pem = mlkem_key.and_then(|p| read_to_string(p).ok());
+
+        EnveloppePrivee::from_str_combined(key_cert_str, ca_pem, &x25519_pem, mlkem_pem.as_deref())
     }
 
     fn verifier_correspondance(&self) -> Result<(), Error> {
@@ -503,54 +823,6 @@ impl EnveloppePrivee {
     pub fn fingerprint(&self) -> Result<String, Error> {
         let pk = self.enveloppe_pub.certificat.public_key()?;
         Ok(calculer_fingerprint_pk(&pk)?)
-    }
-
-    // ---- X25519 independent key support (v2 encryption) ----
-
-    /// Create a new EnveloppePrivee with an independent X25519 private key.
-    pub fn with_x25519_key(mut self, cle_x25519_privee: PKey<Private>) -> Self {
-        self.cle_x25519_privee = Some(cle_x25519_privee);
-        self
-    }
-
-    /// Load an EnveloppePrivee and attach an X25519 key loaded from a separate PEM string.
-    pub fn from_str_with_x25519<C, K, A, X>(cert: C, key: K, ca: A, x25519_pem: X) -> Result<Self, Error>
-    where C: AsRef<str>, K: ToString, A: ToString, X: AsRef<[u8]> {
-        let enveloppe = Self::from_str(cert, key, ca)?;
-        let cle_x25519 = PKey::private_key_from_pem(x25519_pem.as_ref())
-            .map_err(|e| Error::String(format!("EnveloppePrivee from_str_with_x25519 Erreur chargement cle X25519 : {:?}", e)))?;
-        Ok(enveloppe.with_x25519_key(cle_x25519))
-    }
-
-    /// Load an EnveloppePrivee and attach an X25519 key loaded from a separate PEM file.
-    pub fn from_files_with_x25519(cert: &PathBuf, key: &PathBuf, ca: &PathBuf, x25519_path: &PathBuf) -> Result<Self, Error> {
-        let enveloppe = Self::from_files(cert, key, ca)?;
-        let x25519_pem = read_to_string(x25519_path)
-            .map_err(|e| Error::String(format!("EnveloppePrivee from_files_with_x25519 Erreur lecture fichier X25519 : {:?}", e)))?;
-        let cle_x25519 = PKey::private_key_from_pem(x25519_pem.as_bytes())
-            .map_err(|e| Error::String(format!("EnveloppePrivee from_files_with_x25519 Erreur chargement cle X25519 : {:?}", e)))?;
-        Ok(enveloppe.with_x25519_key(cle_x25519))
-    }
-
-    /// Get the independent X25519 private key, or derive one from Ed25519 for legacy compatibility.
-    pub fn get_x25519_private_key(&self) -> Result<PKey<Private>, Error> {
-        // Return independent X25519 private key if available (v2)
-        if let Some(ref x25519) = self.cle_x25519_privee {
-            return Ok(x25519.clone());
-        }
-
-        // Legacy: derive from Ed25519 private key (v1)
-        convertir_private_ed25519_to_x25519(&self.cle_privee)
-    }
-
-    /// Export the X25519 private key as PKCS#8 PEM (for saving to MODULE.xkey.pem).
-    pub fn export_x25519_pem(&self) -> Result<String, Error> {
-        let x25519_key = self.get_x25519_private_key()?;
-        let pem = x25519_key.private_key_to_pem_pkcs8()
-            .map_err(|e| Error::Openssl(e))?;
-        let pem_str = String::from_utf8(pem)
-            .map_err(|e| Error::String(format!("Export X25519 PEM encodage UTF-8 : {:?}", e)))?;
-        Ok(pem_str)
     }
 }
 
@@ -606,7 +878,8 @@ fn parse_x509(cert: &[u8]) -> Result<ExtensionsMilleGrille, Error> {
     let mut user_id = None;
     let mut delegation_globale = None;
     let mut delegation_domaines = None;
-    let mut encryption_key_x25519: Option<[u8; 32]> = None;
+    let mut x_key: Option<ClePubliqueX> = None;
+    let mut x_pqc_key: Option<ClePubliquePQ> = None;
     let mut is_ca = false;
 
     for ext in extensions {
@@ -618,12 +891,34 @@ fn parse_x509(cert: &[u8]) -> Result<ExtensionsMilleGrille, Error> {
             OID_USERID => { user_id = Some(String::from_utf8(ext.value.to_vec()).expect("Erreur extraction user_id")) },
             OID_DELEGATION_GLOBALE => { delegation_globale = Some(String::from_utf8(ext.value.to_vec()).expect("Erreur extraction delegation_globale")) },
             OID_DELEGATION_DOMAINES => { delegation_domaines = Some(extraire_vec_strings(ext.value).expect("Erreur extraction delegation_domaines")) },
-            OID_ENCRYPTION_KEY => {
-                // Parse X25519 encryption key extension: [version: 1 byte][x25519_public: 32 bytes]
-                if ext.value.len() == 33 && ext.value[0] == 1 {
-                    let mut key_bytes = [0u8; 32];
-                    key_bytes.copy_from_slice(&ext.value[1..33]);
-                    encryption_key_x25519 = Some(key_bytes);
+            OID_X_KEY => {
+                // X-Key : [algo: 1 octet][cle publique brute] — §7.2.
+                match ext.value.split_first() {
+                    Some((code, key)) if AlgoCleX::depuis_code(*code).is_some() => {
+                        match AlgoCleX::depuis_code(*code)
+                            .unwrap()
+                            .let_key(key.to_vec())
+                        {
+                            Ok(cle) => x_key = Some(cle),
+                            Err(e) => debug!("Extension X-Key ignoree : {:?}", e),
+                        }
+                    },
+                    _ => debug!("Extension X-Key inconnue (code {:02x})", ext.value.first().copied().unwrap_or(0)),
+                }
+            },
+            OID_X_PQC_KEY => {
+                // X-PQC-Key : [algo: 1 octet][cle publique brute] — §7.2.
+                match ext.value.split_first() {
+                    Some((code, key)) if AlgoClePQ::depuis_code(*code).is_some() => {
+                        match AlgoClePQ::depuis_code(*code)
+                            .unwrap()
+                            .let_key(key.to_vec())
+                        {
+                            Ok(cle) => x_pqc_key = Some(cle),
+                            Err(e) => debug!("Extension X-PQC-Key ignoree : {:?}", e),
+                        }
+                    },
+                    _ => debug!("Extension X-PQC-Key inconnue (code {:02x})", ext.value.first().copied().unwrap_or(0)),
                 }
             },
             _ => (), // Inconnu
@@ -638,7 +933,7 @@ fn parse_x509(cert: &[u8]) -> Result<ExtensionsMilleGrille, Error> {
 
     Ok(ExtensionsMilleGrille {
         exchanges, roles, domaines, user_id, delegation_globale,
-        delegation_domaines, encryption_key_x25519, is_ca
+        delegation_domaines, x_key, x_pqc_key, is_ca
     })
 }
 
@@ -650,9 +945,10 @@ pub struct ExtensionsMilleGrille {
     pub user_id: Option<String>,
     pub delegation_globale: Option<String>,
     pub delegation_domaines: Option<Vec<String>>,
-    /// X25519 public key for encryption (independent key, not derived from Ed25519).
-    /// Format: [version: 1 byte][x25519_public: 32 bytes]
-    pub encryption_key_x25519: Option<[u8; 32]>,
+    /// Cle KEM classique (extension X-Key, OID 1.2.3.4.6). None = certificat pre-V2.
+    pub x_key: Option<ClePubliqueX>,
+    /// Cle KEM post-quantique (extension X-PQC-Key, OID 1.2.3.4.7). None = entite classique.
+    pub x_pqc_key: Option<ClePubliquePQ>,
     /// basicConstraints CA flag extracted from the X.509 extension.
     pub is_ca: bool,
 }
@@ -842,6 +1138,53 @@ MJyb/Ppa2C6PraSVPgJGWKl+/5S5tBr58KFNg+0H94CH4d1VCPwI
         let securite = extensions.exchanges.unwrap();
         assert_eq!(4, securite.len());
         assert_eq!("4.secure", securite.get(0).unwrap());
+    }
+
+    #[test]
+    fn extension_x_key_roundtrip() {
+        use openssl::asn1::Asn1Time;
+        use openssl::hash::MessageDigest;
+        use openssl::x509::{X509Builder, X509NameBuilder};
+
+        // Construire les deux extensions avec des cles factices de bonne taille.
+        let cle_x = ClePubliqueX::new(AlgoCleX::X25519, vec![0x7Au8; 32]).unwrap();
+        let cle_pq = ClePubliquePQ::new(AlgoClePQ::Mlkem768, vec![0x42u8; 1184]).unwrap();
+
+        // Certificat auto-signe Ed25519 portant les extensions.
+        let cle = PKey::generate_ed25519().unwrap();
+        let mut nom = X509NameBuilder::new().unwrap();
+        nom.append_entry_by_text("CN", "mg-xkey-test").unwrap();
+        let nom = nom.build();
+
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(3).unwrap();
+        builder.set_subject_name(&nom).unwrap();
+        builder.set_issuer_name(&nom).unwrap();
+        builder.set_pubkey(&cle).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        builder.append_extension(cle_x.extension_x509().unwrap()).unwrap();
+        builder.append_extension(cle_pq.extension_x509().unwrap()).unwrap();
+        builder.sign(&cle, MessageDigest::null()).unwrap();
+        let cert = builder.build();
+
+        // Re-parsre avec le parseur x509-parser du crate.
+        let ext = parse_x509(&cert.to_der().unwrap()).unwrap();
+        assert_eq!(Some(cle_x), ext.x_key);
+        assert_eq!(Some(cle_pq), ext.x_pqc_key);
+    }
+
+    #[test]
+    fn extension_x_key_tailles_validees() {
+        // Taille de cle incorrecte rejetee.
+        assert!(ClePubliqueX::new(AlgoCleX::X448, vec![0u8; 32]).is_err());
+        assert!(ClePubliquePQ::new(AlgoClePQ::Mlkem512, vec![0u8; 1184]).is_err());
+        // 800 est la taille brute ML-KEM-512 (FIPS 203), pas 768 (celle du ct).
+        assert!(ClePubliquePQ::new(AlgoClePQ::Mlkem512, vec![0u8; 800]).is_ok());
+        // Extension sur un certificat sans extension X-Key = None.
+        let cert = EnveloppeCertificat::try_from(CERT_1).unwrap();
+        let ext = cert.extensions().unwrap();
+        assert!(ext.x_key.is_none() && ext.x_pqc_key.is_none());
     }
 
 
