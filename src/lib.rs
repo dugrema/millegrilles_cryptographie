@@ -19,6 +19,8 @@ pub mod x509_store;
 pub mod x25519;
 #[cfg(all(feature = "openssl", feature = "kem"))]
 pub mod kem;
+#[cfg(all(feature = "openssl", feature = "kem"))]
+pub mod ksym;
 #[cfg(all(feature = "alloc", feature = "kem"))]
 pub mod cle_entree;
 #[cfg(all(feature = "chiffrage"))]

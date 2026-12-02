@@ -60,7 +60,7 @@ pub struct CleEntreeV2 {
     pub ephPub: String,
     /// Classical KEM algorithm: `"x25519"` or `"x448"` (§4.2, D-005).
     pub ephAlgo: String,
-    /// Base64url 12-byte ChaCha20-Poly1305 nonce (prefix of the KDF hash).
+    /// Base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG-generated, D-004).
     pub nonce: String,
     /// Base64url ChaCha20-Poly1305 ciphertext + tag.
     pub ct: String,
@@ -143,16 +143,14 @@ pub fn verifier_keyid(
 // KDFs (§9.1/§9.2, D-004)
 // ---------------------------------------------------------------------------
 
-/// Classical KDF: `blake2s-256(shared || ephPub)` -> (chacha_key, nonce).
-fn kdf_classique(shared: &[u8], eph_pub: &[u8]) -> ([u8; 32], [u8; TAILLE_NONCE]) {
+/// Classical KDF: `blake2s-256(shared || ephPub)` -> chacha_key (nonce is random, D-004).
+fn kdf_classique(shared: &[u8], eph_pub: &[u8]) -> [u8; 32] {
     let mut buf = Vec::with_capacity(shared.len() + eph_pub.len());
     buf.extend_from_slice(shared);
     buf.extend_from_slice(eph_pub);
     let mut h = [0u8; 32];
     hacher_bytes_into(&buf, HachageCode::Blake2s256, &mut h);
-    let mut nonce = [0u8; TAILLE_NONCE];
-    nonce.copy_from_slice(&h[0..TAILLE_NONCE]);
-    (h, nonce)
+    h
 }
 
 /// Hybrid KDF: `blake2s-256(mlkem_shared || x25519_shared || enc_pqc || ephPub)`.
@@ -161,7 +159,7 @@ fn kdf_hybride(
     shared: &[u8],
     enc_pqc: &[u8],
     eph_pub: &[u8],
-) -> ([u8; 32], [u8; TAILLE_NONCE]) {
+) -> [u8; 32] {
     let mut buf =
         Vec::with_capacity(mlkem_shared.len() + shared.len() + enc_pqc.len() + eph_pub.len());
     buf.extend_from_slice(mlkem_shared);
@@ -170,9 +168,7 @@ fn kdf_hybride(
     buf.extend_from_slice(eph_pub);
     let mut h = [0u8; 32];
     hacher_bytes_into(&buf, HachageCode::Blake2s256, &mut h);
-    let mut nonce = [0u8; TAILLE_NONCE];
-    nonce.copy_from_slice(&h[0..TAILLE_NONCE]);
-    (h, nonce)
+    h
 }
 
 // ---------------------------------------------------------------------------
@@ -241,11 +237,13 @@ pub fn chiffrer_cle_secrete_v2(
     // 4. Sign the payload -> keyId.
     let keyid = calculer_keyid(sender_ed_priv, domaines, &eph_pub_raw)?;
 
-    // 5. KDF + 6. Encrypt.
-    let (chacha_key, nonce) = kdf_classique(&shared, &eph_pub_raw);
+    // 5. KDF (key only) + 6. Random nonce + 7. Encrypt.
+    let chacha_key = kdf_classique(&shared, &eph_pub_raw);
+    let mut nonce_bytes = [0u8; TAILLE_NONCE];
+    openssl::rand::rand_bytes(&mut nonce_bytes).expect("rand_bytes failed"); // Random nonce (D-004)
     let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
     let ct = aead
-        .encrypt(Nonce::<ChaCha20Poly1305>::from_slice(&nonce), cle_secrete.as_ref())
+        .encrypt(Nonce::<ChaCha20Poly1305>::from_slice(&nonce_bytes), cle_secrete.as_ref())
         .map_err(|e| Error::from(e))?;
 
     // 7. Entry dict.
@@ -255,7 +253,7 @@ pub fn chiffrer_cle_secrete_v2(
         domaines: domaines.to_vec(),
         ephPub: b64url_encode(&eph_pub_raw),
         ephAlgo: eph_algo.to_string(),
-        nonce: b64url_encode(&nonce),
+        nonce: b64url_encode(&nonce_bytes),
         ct: b64url_encode(&ct),
         pqcPub: None,
         pqcAlgo: None,
@@ -291,11 +289,13 @@ pub fn chiffrer_cle_secrete_v2_hybride(
     // 5. Sign the payload -> keyId (covers ephPub only, not pqcPub — §14.4).
     let keyid = calculer_keyid(sender_ed_priv, domaines, &eph_pub_raw)?;
 
-    // 6. Hybrid KDF + 7. Encrypt.
-    let (chacha_key, nonce) = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
+    // 6. Hybrid KDF (key only) + 7. Random nonce + 8. Encrypt.
+    let chacha_key = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
+    let mut nonce_bytes = [0u8; TAILLE_NONCE];
+    openssl::rand::rand_bytes(&mut nonce_bytes).expect("rand_bytes failed"); // Random nonce (D-004)
     let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
     let ct = aead
-        .encrypt(Nonce::<ChaCha20Poly1305>::from_slice(&nonce), cle_secrete.as_ref())
+        .encrypt(Nonce::<ChaCha20Poly1305>::from_slice(&nonce_bytes), cle_secrete.as_ref())
         .map_err(|e| Error::from(e))?;
 
     // 8. Hybrid entry dict.
@@ -305,7 +305,7 @@ pub fn chiffrer_cle_secrete_v2_hybride(
         domaines: domaines.to_vec(),
         ephPub: b64url_encode(&eph_pub_raw),
         ephAlgo: eph_algo.to_string(),
-        nonce: b64url_encode(&nonce),
+        nonce: b64url_encode(&nonce_bytes),
         ct: b64url_encode(&ct),
         pqcPub: Some(b64url_encode(&enc_pqc)),
         pqcAlgo: Some(param.algo().to_string()),
@@ -368,10 +368,7 @@ fn dechiffrer_classique_interne(
     let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, eph_algo)
         .map_err(Error::Openssl)?;
     let shared = ecdh_partage(recipient_x_priv.as_ref(), &eph_pub)?;
-    let (chacha_key, expected_nonce) = kdf_classique(&shared, &eph_pub_raw);
-    if nonce != expected_nonce {
-        return Err(Error::Str("cle_entree: nonce ne correspond pas au KDF"));
-    }
+    let chacha_key = kdf_classique(&shared, &eph_pub_raw);
 
     let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
     let plaintext = aead
@@ -417,10 +414,7 @@ pub fn dechiffrer_cle_secrete_v2_hybride(
         .map_err(Error::Openssl)?;
     let shared_x = ecdh_partage(recipient_x_priv.as_ref(), &eph_pub)?;
 
-    let (chacha_key, expected_nonce) = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
-    if nonce != expected_nonce {
-        return Err(Error::Str("cle_entree: nonce ne correspond pas au KDF"));
-    }
+    let chacha_key = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
 
     let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
     let plaintext = aead
