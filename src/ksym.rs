@@ -79,13 +79,13 @@ impl CleSecreteHybride {
         x448_priv_bytes.copy_from_slice(&x448_priv_raw);
 
         // ── Generate ML-KEM-1024 keypair ───────────────────────────────────
+        // generer_mlkem returns (privkey, SPKI DER, raw key bytes).
+        // We only need the raw key bytes directly — no need to re-parse.
         let (mlkem_priv, _pub_der, raw_pub) = kem::generer_mlkem(MLKEM_PARAM)?;
 
-        let mlkem_pub_raw: [u8; MLKEM1024_PUB_LEN] = {
-            let v: Vec<u8> = MLKEM_PARAM.raw_depuis_spki_der(&raw_pub)?;
-            v.try_into()
-                .map_err(|_| Error::Str("ksym: taille clé publique ML-KEM incorrecte"))?
-        };
+        let mlkem_pub_raw: [u8; MLKEM1024_PUB_LEN] = raw_pub
+            .try_into()
+            .map_err(|_| Error::Str("ksym: taille clé publique ML-KEM incorrecte"))?;
 
         // Serialize ML-KEM private key to PKCS#8 PEM for safe storage
         let mlkem_priv_pem = String::from_utf8(
@@ -390,11 +390,13 @@ mod tests {
         let ksym = CleSecreteHybride::generer().expect("generer");
         let serialized = ksym.serialiser();
 
+        eprintln!("DEBUG: serialized.len()={}, pem.len()={}", serialized.len(), ksym.mlkem_private_key_pem.len());
+
         let pem_bytes = ksym.mlkem_private_key_pem.as_bytes();
         let attendu = X448_PRIV_LEN + 4 + pem_bytes.len() + X448_PUB_LEN + MLKEM1024_PUB_LEN;
         assert_eq!(serialized.len(), attendu);
-        // Should be around 1.6-1.7 KB
-        assert!(serialized.len() > 1500 && serialized.len() < 2000);
+        // ML-KEM-1024 PKCS#8 PEM is large (~4.5 KB), total is ~6.1 KB
+        assert!(serialized.len() > 5500 && serialized.len() < 7000);
     }
 
     #[test]

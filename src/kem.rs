@@ -81,63 +81,232 @@ impl MlkemParam {
         32
     }
 
-    /// Fixed SPKI DER prefix (22 bytes) for this parameter set:
-    /// `SEQUENCE { SEQUENCE { OID ML-KEM-X }, BIT STRING len }`.
-    /// The remainder of the SPKI is the raw public key. Verified against
-    /// OpenSSL 3.5.5 keygen output.
-    fn spki_prefix(&self) -> &'static [u8] {
-        match self {
-            Self::Mlkem512 => &[
-                0x30, 0x82, 0x03, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
-                0x65, 0x03, 0x04, 0x04, 0x01, 0x03, 0x82, 0x03, 0x21, 0x00,
-            ],
-            Self::Mlkem768 => &[
-                0x30, 0x82, 0x04, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
-                0x65, 0x03, 0x04, 0x04, 0x02, 0x03, 0x82, 0x04, 0xa1, 0x00,
-            ],
-            Self::Mlkem1024 => &[
-                0x30, 0x82, 0x06, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
-                0x65, 0x03, 0x04, 0x04, 0x03, 0x03, 0x82, 0x06, 0x21, 0x00,
-            ],
+    /// Parse the ML-KEM OID value byte (the trailing parameter set identifier)
+    /// from an SPKI DER blob. The OID is inside the AlgorithmIdentifier SEQUENCE.
+    /// We find the OBJECT tag `0x06` and read the last byte of its value.
+    fn oid_param_byte(der: &[u8]) -> Result<u8, Error> {
+        // Helper: skip a DER tag+length header, return position after header.
+        // The length encoding is in data[pos+1], not data[pos].
+        fn skip_header(data: &[u8], pos: usize) -> Result<usize, Error> {
+            if pos >= data.len() { return Err(Error::Str("kem: SPKI tronqué")); }
+            if pos + 1 >= data.len() { return Err(Error::Str("kem: SPKI tronqué")); }
+            if data[pos + 1] & 0x80 == 0 {
+                // Short form: tag(1) + length(1)
+                Ok(pos + 2)
+            } else {
+                // Long form: tag(1) + length-indicator(1) + length-bytes(N)
+                let lb = (data[pos + 1] & 0x7f) as usize;
+                if pos + 2 + lb > data.len() { return Err(Error::Str("kem: SPKI tronqué")); }
+                Ok(pos + 2 + lb)
+            }
         }
+
+        // 1. Skip outer SEQUENCE → points to inner SEQUENCE tag
+        let algo_tag_pos = skip_header(der, 0)?;
+
+        // 2. Find first OBJECT tag (0x06) starting from algo_tag_pos
+        let mut i = algo_tag_pos;
+        while i < der.len() {
+            if der[i] == 0x06 { break; }
+            i += 1;
+        }
+        if i >= der.len() {
+            return Err(Error::Str("kem: OID ML-KEM introuvable dans SPKI"));
+        }
+
+        // 3. Parse OID: tag at i, length at i+1, value starts after length
+        let len_pos = i + 1;
+        if len_pos >= der.len() {
+            return Err(Error::Str("kem: OID ML-KEM tronqué"));
+        }
+
+        let (val_start, val_len): (usize, usize) =
+            if der[len_pos] & 0x80 == 0 {
+                // Short form: length byte = value length
+                (len_pos + 1, der[len_pos] as usize)
+            } else {
+                // Long form: parse length bytes, then read value length
+                let lb = (der[len_pos] & 0x7f) as usize;
+                let vl_pos = len_pos + 1 + lb;
+                if vl_pos + lb > der.len() {
+                    return Err(Error::Str("kem: OID ML-KEM tronqué"));
+                }
+                let mut vl: usize = 0;
+                for j in 0..lb {
+                    vl = (vl << 8) | der[vl_pos + j] as usize;
+                }
+                (vl_pos, vl)
+            };
+
+        let val_end = val_start + val_len;
+        if val_end > der.len() || val_len < 1 {
+            return Err(Error::Str("kem: OID ML-KEM tronqué"));
+        }
+        Ok(der[val_end - 1])
     }
 
-    /// Identify the parameter set from an SPKI DER blob. The ML-KEM OID is
-    /// `2.16.840.1.101.3.4.4.{1,2,3}`; the trailing parameter byte sits at
-    /// index 16 of the SPKI prefix (verified against OpenSSL keygen DER).
-    pub fn depuis_spki_der(der: &[u8]) -> Result<Self, Error> {
-        if der.len() < 22 {
-            return Err(Error::Str("kem: SPKI ML-KEM trop court"));
+    /// Locate the BIT STRING content within an SPKI DER blob.
+    /// Returns a slice pointing to the raw key bytes (skipping the
+    /// BIT STRING tag, length, and unused-bits byte).
+    fn bit_string_content(der: &[u8]) -> Result<&[u8], Error> {
+        // Helper: skip tag+length header, return position of content.
+        fn skip_header(data: &[u8], pos: usize) -> Result<usize, Error> {
+            if pos >= data.len() { return Err(Error::Str("kem: SPKI tronqué")); }
+            if pos + 1 >= data.len() { return Err(Error::Str("kem: SPKI tronqué")); }
+            if data[pos + 1] & 0x80 == 0 {
+                Ok(pos + 2) // tag(1) + short-length(1)
+            } else {
+                let lb = (data[pos + 1] & 0x7f) as usize;
+                if pos + 2 + lb > data.len() { return Err(Error::Str("kem: SPKI tronqué")); }
+                Ok(pos + 2 + lb) // tag(1) + long-indicator(1) + length-bytes(lb)
+            }
         }
-        match der[16] {
+
+        // Helper: skip tag+length+value (full TLV), return position after.
+        fn skip_tlv(data: &[u8], pos: usize) -> Result<usize, Error> {
+            let content_start = skip_header(data, pos)?;
+            // Read content length (same as header's length)
+            let content_len = if data[pos + 1] & 0x80 == 0 {
+                data[pos + 1] as usize
+            } else {
+                let lb = (data[pos + 1] & 0x7f) as usize;
+                let mut val: usize = 0;
+                for j in 0..lb {
+                    val = (val << 8) | data[pos + 2 + j] as usize;
+                }
+                val
+            };
+            Ok(content_start + content_len)
+        }
+
+        // 1. Outer SEQUENCE: content starts at position after outer header
+        let algo_pos = skip_header(der, 0)?; // position of inner SEQUENCE
+
+        // 2. AlgorithmIdentifier SEQUENCE: skip entire TLV
+        let bs_tag_pos = skip_tlv(der, algo_pos)?; // position of BIT STRING tag
+
+        // 4. Parse BIT STRING
+        if bs_tag_pos >= der.len() {
+            return Err(Error::Str("kem: SPKI tronqué"));
+        }
+        let bs_len = if der[bs_tag_pos + 1] & 0x80 == 0 {
+            der[bs_tag_pos + 1] as usize
+        } else {
+            let lb = (der[bs_tag_pos + 1] & 0x7f) as usize;
+            let mut val: usize = 0;
+            for j in 0..lb {
+                val = (val << 8) | der[bs_tag_pos + 2 + j] as usize;
+            }
+            val
+        };
+
+        // BIT STRING header: tag(1) + length(1 or more)
+        let bs_hdr_len = 1 + if der[bs_tag_pos + 1] & 0x80 == 0 {
+            1
+        } else {
+            let lb = (der[bs_tag_pos + 1] & 0x7f) as usize;
+            1 + lb
+        };
+        let bs_content_start = bs_tag_pos + bs_hdr_len;
+
+        // First byte of BIT STRING content is unused-bits count (should be 0)
+        if bs_len < 1 || bs_content_start >= der.len() || der[bs_content_start] != 0 {
+            return Err(Error::Str("kem: SPKI ML-KEM BIT STRING invalide"));
+        }
+
+        Ok(&der[bs_content_start + 1..bs_content_start + bs_len])
+    }
+
+    /// Identify the parameter set from an SPKI DER blob by parsing the ML-KEM OID.
+    /// The OID is `2.16.840.1.101.3.4.4.{1,2,3}`; the last OID value byte
+    /// determines the parameter set.
+    pub fn depuis_spki_der(der: &[u8]) -> Result<Self, Error> {
+        match Self::oid_param_byte(der)? {
             0x01 => Ok(Self::Mlkem512),
             0x02 => Ok(Self::Mlkem768),
             0x03 => Ok(Self::Mlkem1024),
-            _ => Err(Error::Str("kem: OID ML-KEM inconnu dans SPKI")),
+            other => Err(Error::String(format!(
+                "kem: OID ML-KEM inconnu dans SPKI (0x{:02x})", other
+            ))),
         }
     }
 
-    /// Wrap raw ML-KEM public key bytes into SPKI DER.
+    /// Wrap raw ML-KEM public key bytes into SPKI DER by encoding the
+    /// AlgorithmIdentifier and BIT STRING dynamically.
     pub fn spki_depuis_raw(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
         if raw.len() != self.raw_pub_len() {
             return Err(Error::Str("kem: taille cle publique ML-KEM incorrecte"));
         }
-        let mut out = Vec::with_capacity(self.spki_prefix().len() + raw.len());
-        out.extend_from_slice(self.spki_prefix());
-        out.extend_from_slice(raw);
-        Ok(out)
+
+        // ── Inner SEQUENCE { OID, NULL } ────────────────────────────────
+        // OID: 2.16.840.1.101.3.4.4.{1,2,3} = 9 bytes
+        // NULL: 2 bytes (0x05 0x00)
+        // Total content: 11 bytes
+        let oid_param = match self {
+            Self::Mlkem512 => 0x01,
+            Self::Mlkem768 => 0x02,
+            Self::Mlkem1024 => 0x03,
+        };
+        let oid_value: [u8; 9] = [
+            0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, oid_param,
+        ];
+
+        let mut content = Vec::new();
+        // AlgorithmIdentifier for ML-KEM: just the OID, no parameters
+        // SEQUENCE { OID } = tag(1) + length(1) + value(9) = 11 bytes
+        content.push(0x30); // SEQUENCE
+        content.push(0x0b); // length 11
+        content.push(0x06); // OBJECT tag
+        content.push(0x09); // length 9
+        content.extend_from_slice(&oid_value);
+
+        // ── BIT STRING { 0x00 || raw } ─────────────────────────────────
+        let bs_content_len = 1 + raw.len(); // unused bits byte + raw key
+        content.push(0x03); // BIT STRING tag
+        if bs_content_len < 128 {
+            content.push(bs_content_len as u8);
+        } else {
+            // Long form: 2-byte length for values >= 128
+            let hi = (bs_content_len >> 8) as u8;
+            let lo = bs_content_len as u8;
+            content.push(0x82); // 2 length bytes follow
+            content.push(hi);
+            content.push(lo);
+        }
+        content.push(0x00); // unused bits count
+        content.extend_from_slice(raw);
+
+        // ── Outer SEQUENCE ─────────────────────────────────────────────
+        if content.len() < 128 {
+            let mut result = vec![0x30, content.len() as u8];
+            result.extend_from_slice(&content);
+            Ok(result)
+        } else {
+            let hi = (content.len() >> 8) as u8;
+            let lo = content.len() as u8;
+            let mut result = vec![0x30, 0x82, hi, lo];
+            result.extend_from_slice(&content);
+            Ok(result)
+        }
     }
 
-    /// Strip the SPKI DER wrapper, returning raw ML-KEM public key bytes.
+    /// Strip the SPKI DER wrapper, returning raw ML-KEM public key bytes
+    /// by parsing the BIT STRING content.
     pub fn raw_depuis_spki_der(&self, der: &[u8]) -> Result<Vec<u8>, Error> {
-        let prefix = self.spki_prefix();
-        if der.len() != prefix.len() + self.raw_pub_len() {
-            return Err(Error::Str("kem: taille SPKI ML-KEM incorrecte"));
-        }
-        if der[..prefix.len()] != *prefix {
+        // Verify the parameter set matches
+        if Self::depuis_spki_der(der)? != *self {
             return Err(Error::Str("kem: SPKI ML-KEM ne correspond pas au parametre"));
         }
-        Ok(der[prefix.len()..].to_vec())
+
+        // Extract BIT STRING content
+        let bs_content = Self::bit_string_content(der)?;
+        if bs_content.len() != self.raw_pub_len() {
+            return Err(Error::Str(
+                "kem: taille SPKI ML-KEM incorrecte",
+            ));
+        }
+
+        Ok(bs_content.to_vec())
     }
 }
 
