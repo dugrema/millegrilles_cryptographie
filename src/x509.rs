@@ -30,12 +30,14 @@ const OID_DOMAINES: &str = "1.2.3.4.2";
 const OID_USERID: &str = "1.2.3.4.3";
 const OID_DELEGATION_GLOBALE: &str = "1.2.3.4.4";
 const OID_DELEGATION_DOMAINES: &str = "1.2.3.4.5";
+const OID_DELEGATION_SOUS_DOMAINES: &str = "1.2.3.4.6";
 /// X-Key (classical KEM), docs/pqc_design.md §7.1/§7.2. Payload: [algo: 1 octet][public key].
-const OID_X_KEY: &str = "1.2.3.4.6";
+const OID_X_KEY: &str = "1.2.3.4.7";
 /// X-PQC-Key (quantum KEM), docs/pqc_design.md §7.1/§7.2. Payload: [algo: 1 octet][public key].
-/// NOTE: l'ancienne utilisation prototype de 1.2.3.4.7 (version octet + X25519 32 octets)
-/// est remplacee — aucun certificat emis ne l'utilise (D-011).
-const OID_X_PQC_KEY: &str = "1.2.3.4.7";
+/// NOTE: 1.2.3.4.7 est X-Key (classement classique, X25519/X448). 1.2.3.4.6 est
+/// DELEGATIONS_SOUSDOMAINES_OID (Python). L'ancien prototype utilisait 1.2.3.4.6
+/// avec version || X25519[32] mais n'a jamais ete emis en production (D-011).
+const OID_X_PQC_KEY: &str = "1.2.3.4.8";
 
 // ---------------------------------------------------------------------------
 // Cle KEM portees par les extensions X-Key / X-PQC-Key (§7.2)
@@ -86,7 +88,7 @@ impl AlgoCleX {
     }
 }
 
-/// Cle publique classique portee par l'extension X-Key (OID 1.2.3.4.6).
+/// Cle publique classique portee par l'extension X-Key (OID 1.2.3.4.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClePubliqueX {
     pub algo: AlgoCleX,
@@ -269,7 +271,7 @@ impl PrivateKeyPostQuantumEncryptionKey {
     }
 }
 
-/// Cle publique post-quantique portee par l'extension X-PQC-Key (OID 1.2.3.4.7).
+/// Cle publique post-quantique portee par l'extension X-PQC-Key (OID 1.2.3.4.8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClePubliquePQ {
     pub algo: AlgoClePQ,
@@ -525,14 +527,14 @@ impl EnveloppeCertificat {
         }
     }
 
-    /// Get the classical KEM public key (X-Key, OID 1.2.3.4.6) from the certificate.
+    /// Get the classical KEM public key (X-Key, OID 1.2.3.4.7) from the certificate.
     /// Returns None for certificates issued before V2 (without the extension).
     pub fn get_x_key(&self) -> Result<Option<ClePubliqueX>, Error> {
         let ext = self.extensions()?;
         Ok(ext.x_key)
     }
 
-    /// Get the post-quantum KEM public key (X-PQC-Key, OID 1.2.3.4.7) from the certificate.
+    /// Get the post-quantum KEM public key (X-PQC-Key, OID 1.2.3.4.8) from the certificate.
     /// Returns None for classical-only entities.
     pub fn get_x_pqc_key(&self) -> Result<Option<ClePubliquePQ>, Error> {
         let ext = self.extensions()?;
@@ -945,9 +947,9 @@ pub struct ExtensionsMilleGrille {
     pub user_id: Option<String>,
     pub delegation_globale: Option<String>,
     pub delegation_domaines: Option<Vec<String>>,
-    /// Cle KEM classique (extension X-Key, OID 1.2.3.4.6). None = certificat pre-V2.
+    /// Cle KEM classique (extension X-Key, OID 1.2.3.4.7). None = certificat pre-V2.
     pub x_key: Option<ClePubliqueX>,
-    /// Cle KEM post-quantique (extension X-PQC-Key, OID 1.2.3.4.7). None = entite classique.
+    /// Cle KEM post-quantique (extension X-PQC-Key, OID 1.2.3.4.8). None = entite classique.
     pub x_pqc_key: Option<ClePubliquePQ>,
     /// basicConstraints CA flag extracted from the X.509 extension.
     pub is_ca: bool,
@@ -1200,9 +1202,10 @@ MJyb/Ppa2C6PraSVPgJGWKl+/5S5tBr58KFNg+0H94CH4d1VCPwI
         let path_cert = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.cert.pem");
         let path_key = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.key.pem");
         let path_ca = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem");
+        let path_xkey = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.xkey.pem");
 
         // Charger enveloppe. Verifie automatiquement la correspondance.
-        let result = EnveloppePrivee::from_files(&path_cert, &path_key, &path_ca);
+        let result = EnveloppePrivee::from_files(&path_cert, &path_key, &path_ca, &path_xkey, None);
         if let Err(e) = &result {
             error!("{:?}", e);
         }
@@ -1213,9 +1216,10 @@ MJyb/Ppa2C6PraSVPgJGWKl+/5S5tBr58KFNg+0H94CH4d1VCPwI
     fn test_enveloppe_privee_combined() {
         let path_keycert = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/manager.pem");
         let path_ca = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem");
+        let path_xkey = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.xkey.pem");
 
         // Charger enveloppe. Verifie automatiquement la correspondance.
-        let result = EnveloppePrivee::from_files_combined(&path_keycert, &path_ca);
+        let result = EnveloppePrivee::from_files_combined(&path_keycert, &path_ca, &path_xkey, None);
         if let Err(e) = &result {
             error!("{:?}", e);
         }
@@ -1227,9 +1231,10 @@ MJyb/Ppa2C6PraSVPgJGWKl+/5S5tBr58KFNg+0H94CH4d1VCPwI
         let path_cert_mauvais = PathBuf::from("/var/opt/millegrilles/secrets/pki.instance.cert");
         let path_key = PathBuf::from("/var/opt/millegrilles/secrets/pki.core.key");
         let path_ca = PathBuf::from("/var/opt/millegrilles/configuration/pki.millegrille.cert");
+        let path_xkey = PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.xkey.pem");
 
         // Charger enveloppe. Verifie automatiquement la correspondance.
-        assert!(EnveloppePrivee::from_files(&path_cert_mauvais, &path_key, &path_ca).is_err());
+        assert!(EnveloppePrivee::from_files(&path_cert_mauvais, &path_key, &path_ca, &path_xkey, None).is_err());
     }
 
 

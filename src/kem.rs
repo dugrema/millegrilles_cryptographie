@@ -5,7 +5,7 @@
 //! `EVP_PKEY_encapsulate` / `EVP_PKEY_decapsulate`, which we call here.
 //!
 //! Public keys on the wire are either raw ML-KEM key bytes (cert extension
-//! 1.2.3.4.7, see docs/pqc_design.md §7.2) or SubjectPublicKeyInfo (SPKI) DER
+//! 1.2.3.4.8, see docs/pqc_design.md §7.2) or SubjectPublicKeyInfo (SPKI) DER
 //! (what OpenSSL's PEM/DER encoding produces). `openssl` can only rebuild a
 //! `PKey` from DER, so the raw<->SPKI helpers here bridge the two. See
 //! docs/decisions.md D-007.

@@ -218,7 +218,7 @@ fn ecdh_partage(cle_privee: &PKeyRef<Private>, peer_publique: &PKey<Public>) -> 
 /// Encrypt a 32-byte secret to a recipient's classical (X25519/X448) public key.
 ///
 /// `recipient_x_pub` is the key extracted from certificate extension OID
-/// 1.2.3.4.6 (§7.2). The returned entry is classical-only (no `pqcPub`).
+/// 1.2.3.4.7 (§7.2). The returned entry is classical-only (no `pqcPub`).
 pub fn chiffrer_cle_secrete_v2(
     cle_secrete: &[u8; TAILLE_CLE_SECRETE],
     recipient_x_pub: &PKey<Public>,
@@ -261,7 +261,7 @@ pub fn chiffrer_cle_secrete_v2(
 }
 
 /// Encrypt a 32-byte secret to a recipient with both a classical public key
-/// (OID 1.2.3.4.6) and an ML-KEM public key (OID 1.2.3.4.7, raw bytes).
+/// (OID 1.2.3.4.7) and an ML-KEM public key (OID 1.2.3.4.8, raw bytes).
 ///
 /// Produces a hybrid entry: the key is protected by the hybrid KDF over both
 /// shared secrets (defense-in-depth, §5/§14.3).

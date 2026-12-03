@@ -95,7 +95,7 @@ fn interop_pem_backup_generer_par_cli() {
         let pub_der_rust = cle_privee.public_key_to_der().unwrap();
         assert_eq!(pub_der_cli, pub_der_rust, "SPKI CLI != SPKI Rust pour {}", algo_cli);
 
-        // Encapsulate to the raw public key (what the cert extension 1.2.3.4.7
+        // Encapsulate to the raw public key (what the cert extension 1.2.3.4.8
         // carries, §7.2), decapsulate with the CLI's private key.
         let raw_pub = param.raw_depuis_spki_der(&pub_der_cli).unwrap();
         assert_eq!(raw_pub.len(), param.raw_pub_len());

@@ -2176,7 +2176,9 @@ mod messages_structs_tests {
         let enveloppe_core = EnveloppePrivee::from_files(
             &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.cert.pem"),
             &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.key.pem"),
-            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem")
+            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem"),
+            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/core.xkey.pem"),
+            None
         ).unwrap();
 
         let chaine_pem = enveloppe_core.enveloppe_pub.chaine_pem().unwrap();

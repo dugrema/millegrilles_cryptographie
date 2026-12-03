@@ -448,7 +448,9 @@ mod chiffrage_mgs4_tests {
         let enveloppe_1 = EnveloppePrivee::from_files(
             &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.cert.pem"),
             &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.key.pem"),
-            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem")
+            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem"),
+            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.xkey.pem"),
+            None
         ).unwrap();
 
         let enveloppes = vec![
@@ -483,7 +485,9 @@ mod chiffrage_mgs4_tests {
         let enveloppe_1 = EnveloppePrivee::from_files(
             &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.cert.pem"),
             &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.key.pem"),
-            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem")
+            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem"),
+            &PathBuf::from("/home/mathieu/tas/dev/millegrilles/dev1/secrets/core.xkey.pem"),
+            None
         ).unwrap();
 
         let cle_secrete = deriver_asymetrique_ed25519(
