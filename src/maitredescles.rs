@@ -110,6 +110,41 @@ impl SignatureDomaines {
         })
     }
 
+    /// Constructeur "placeholder" pour les en-tetes de backup V2 (D-020/D-022).
+    ///
+    /// Dans le mode V2, le secret de backup est *derive* de la cle de backup du
+    /// systeme (et non chiffre par le CA) : il n'y a donc aucun materiel a
+    /// dechiffrer via le CA dans l'en-tete. On produit une entree `NonSigne`
+    /// (`ca: None`) qui porte le `cle_id` comme reference. Cette entree n'est
+    /// pas utilisable avec [`SignatureDomaines::dechiffrer_ca`] ni pour la
+    /// verification de signature — la restoration utilise la re-derivation
+    /// depuis la cle privee de backup (voir `cle_entree::deduire_secret_backup_domaine`).
+    pub fn non_signe<S, T>(domaines: &std::vec::Vec<S>, reference: T) -> Result<Self, Error>
+        where S: AsRef<str>, T: AsRef<str>
+    {
+        if domaines.len() == 0 {
+            Err(Error::Str("La liste des domaines est vide"))?
+        }
+
+        let mut domaines_vec: Vec<String<TAILLE_DOMAINE_STR>, 4> = Vec::new();
+        for domaine in domaines {
+            let domaine = domaine.as_ref().try_into()
+                .map_err(|_| Error::Str("SignatureDomaines.non_signe Erreur domaine, max 32 chars"))?;
+            domaines_vec.push(domaine)
+                .map_err(|_| Error::Str("SignatureDomaines.non_signe Erreur, max 4 domaines"))?;
+        }
+
+        let signature = reference.as_ref().try_into()
+            .map_err(|_| Error::Str("SignatureDomaines.non_signe Erreur reference >96 chars"))?;
+
+        Ok(Self {
+            ca: None,
+            domaines: domaines_vec,
+            signature,
+            version: SignatureDomainesVersion::NonSigne,
+        })
+    }
+
     pub fn verifier_derivee<B>(&self, cle_secrete: B) -> Result<(), Error>
         where B: AsRef<[u8]>
     {

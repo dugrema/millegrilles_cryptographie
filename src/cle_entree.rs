@@ -444,6 +444,235 @@ pub fn calculer_backup_key_id(pub_key_bytes: &[u8]) -> String {
     b64url_encode(&h[0..16])
 }
 
+// ---------------------------------------------------------------------------
+// Backup wrap (§11.3, D-020/D-021)
+// ---------------------------------------------------------------------------
+
+/// Payload encrypted to the **system backup key** (X448 + ML-KEM), stored in
+/// the CA transaction `backup_ct` field (§6.2.6). Self-contained: carries
+/// everything needed to re-derive `data_key` from the backup secret key.
+///
+/// Unlike key entries, the backup wrap has **no keyId signature** — the CA
+/// creates it server-side (the client has no backup key access, D-013).
+///
+/// KDF (§11.3): `data_key = BLAKE2s-256(x448_shared || mlkem_shared)`.
+/// Note this differs from the key-entry hybrid KDF (D-004): the backup wrap
+/// does not mix the ciphertext / ephemeral-pub into the KDF input.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EntreeBackupV1 {
+    /// Base64url X448 ephemeral public key (56 bytes).
+    pub eph_pub: String,
+    /// Classical KEM algorithm — `"x448"` for the system backup key (§11.4).
+    pub eph_algo: String,
+    /// Base64url ML-KEM ciphertext.
+    pub pqc_pub: String,
+    /// ML-KEM parameter, e.g. `"mlkem-1024"` (§11.4).
+    pub pqc_algo: String,
+    /// Base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG, D-004).
+    pub nonce: String,
+    /// Base64url ChaCha20-Poly1305 ciphertext + tag of the 32-byte secret.
+    pub ct: String,
+}
+
+impl EntreeBackupV1 {
+    /// Serialize to the wire JSON string (stored in `backup_ct`).
+    pub fn vers_json(&self) -> Result<String, Error> {
+        serde_json::to_string(self).map_err(Error::SerdeJson)
+    }
+
+    pub fn depuis_json(s: &str) -> Result<Self, Error> {
+        serde_json::from_str(s).map_err(Error::SerdeJson)
+    }
+}
+
+/// Encrypt a 32-byte secret to the system backup key (X448 ECDH + ML-KEM
+/// encapsulation). Used by the CA to produce `backup_ct` (D-021).
+///
+/// `backup_x_pub` must be X448 (§11.4); `backup_pq_pub_raw` is the raw
+/// (non-SPKI) ML-KEM public key as distributed by CoreTopologie.
+pub fn chiffrer_cle_secrete_backup(
+    cle_secrete: &[u8; TAILLE_CLE_SECRETE],
+    backup_x_pub: &PKey<Public>,
+    backup_pq_pub_raw: &[u8],
+    pqc_algo: &str,
+) -> Result<EntreeBackupV1, Error> {
+    if backup_x_pub.id() != Id::X448 {
+        return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
+    }
+    let param = kem::MlkemParam::from_algo(pqc_algo)?;
+
+    // X448 ephemeral keypair + ECDH.
+    let eph = PKey::generate_x448().map_err(Error::Openssl)?;
+    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
+    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub)?;
+
+    // ML-KEM encapsulation.
+    let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
+
+    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+
+    // Random nonce + encrypt.
+    let mut nonce_bytes = [0u8; TAILLE_NONCE];
+    openssl::rand::rand_bytes(&mut nonce_bytes).expect("rand_bytes failed"); // Random nonce (D-004)
+    let aead = ChaCha20Poly1305::new_from_slice(&data_key).expect("cle de 32 octets");
+    let ct = aead
+        .encrypt(Nonce::<ChaCha20Poly1305>::from_slice(&nonce_bytes), cle_secrete.as_ref())
+        .map_err(|e| Error::from(e))?;
+
+    Ok(EntreeBackupV1 {
+        eph_pub: b64url_encode(&eph_pub_raw),
+        eph_algo: "x448".to_string(),
+        pqc_pub: b64url_encode(&enc_pqc),
+        pqc_algo: param.algo().to_string(),
+        nonce: b64url_encode(&nonce_bytes),
+        ct: b64url_encode(&ct),
+    })
+}
+
+/// Decrypt a backup-wrapped secret with the backup secret key (X448 private +
+/// ML-KEM private). This is the restore path (D-022, offline recovery).
+pub fn dechiffrer_cle_secrete_backup(
+    entree: &EntreeBackupV1,
+    backup_x_priv: &PKey<Private>,
+    backup_pq_priv: &PKeyRef<Private>,
+) -> Result<[u8; TAILLE_CLE_SECRETE], Error> {
+    if backup_x_priv.id() != Id::X448 {
+        return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
+    }
+    let _param = kem::MlkemParam::from_algo(&entree.pqc_algo)?;
+
+    let eph_pub_raw = b64url_decode(&entree.eph_pub)?;
+    let enc_pqc = b64url_decode(&entree.pqc_pub)?;
+    let nonce = b64url_decode(&entree.nonce)?;
+    let ct = b64url_decode(&entree.ct)?;
+    if nonce.len() != TAILLE_NONCE {
+        return Err(Error::Str("cle_entree: taille nonce invalide (12 octets attendus)"));
+    }
+
+    // ML-KEM decapsulation + X448 ECDH.
+    let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
+    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, Id::X448)
+        .map_err(Error::Openssl)?;
+    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub)?;
+
+    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+
+    let aead = ChaCha20Poly1305::new_from_slice(&data_key).expect("cle de 32 octets");
+    let plaintext = aead
+        .decrypt(Nonce::<ChaCha20Poly1305>::from_slice(&nonce), ct.as_ref())
+        .map_err(|e| Error::from(e))?;
+    if plaintext.len() != TAILLE_CLE_SECRETE {
+        return Err(Error::Str("cle_entree: cle secrete dechiffree de taille inattendue"));
+    }
+    let mut out = [0u8; TAILLE_CLE_SECRETE];
+    out.copy_from_slice(&plaintext);
+    Ok(out)
+}
+
+/// Backup KDF (§11.3): `blake2s-256(x448_shared || mlkem_shared)`.
+fn kdf_backup(shared_x: &[u8], shared_mlkem: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(shared_x.len() + shared_mlkem.len());
+    buf.extend_from_slice(shared_x);
+    buf.extend_from_slice(shared_mlkem);
+    let mut h = [0u8; 32];
+    hacher_bytes_into(&buf, HachageCode::Blake2s256, &mut h);
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Domain backup secret derivation (§4.0, D-020)
+// ---------------------------------------------------------------------------
+
+/// Result of deriving a **domain backup secret** from the system backup public
+/// key (D-020, layer 2).
+///
+/// The secret is `kdf_backup(shared_x, shared_mlkem)` — identical to the
+/// `data_key` of §11.3 — and is derived (not generated), so it is recoverable
+/// from the backup secret key alone. `eph_pub` / `enc` are the re-derivation
+/// material: they are published in the backup file header so an offline restore
+/// can recompute the secret via ECDH symmetry (D-022) without the ephemeral
+/// private key or the ML-KEM encapsulation randomness.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivationSecretBackup {
+    /// 32-byte domain backup secret.
+    pub secret: [u8; TAILLE_CLE_SECRETE],
+    /// Base64url raw X448 ephemeral public key (56 bytes) — header field.
+    pub eph_pub: String,
+    /// Base64url ML-KEM ciphertext — header field.
+    pub enc: String,
+    /// ML-KEM parameter used (`"mlkem-1024"`, …) — header field.
+    pub pqc_algo: String,
+}
+
+/// Derive the domain backup secret from the system backup **public** key
+/// (X448 ECDH + ML-KEM encapsulation). Generates a fresh ephemeral X448 keypair
+/// and a fresh ML-KEM encapsulation; returns the secret plus the re-derivation
+/// material (`eph_pub`, `enc`) to publish in the backup header.
+///
+/// `backup_x_pub` must be X448 (§11.4); `backup_pq_pub_raw` is the raw (non-SPKI)
+/// ML-KEM public key as distributed by CoreTopologie.
+pub fn derivar_secret_backup_domaine(
+    backup_x_pub: &PKey<Public>,
+    backup_pq_pub_raw: &[u8],
+    pqc_algo: &str,
+) -> Result<DerivationSecretBackup, Error> {
+    if backup_x_pub.id() != Id::X448 {
+        return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
+    }
+    let param = kem::MlkemParam::from_algo(pqc_algo)?;
+
+    // X448 ephemeral keypair + ECDH against the backup public key.
+    let eph = PKey::generate_x448().map_err(Error::Openssl)?;
+    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
+    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub)?;
+
+    // ML-KEM encapsulation against the backup public key.
+    let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
+
+    // secret = data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
+    let secret = kdf_backup(&shared_x, &shared_mlkem);
+
+    Ok(DerivationSecretBackup {
+        secret,
+        eph_pub: b64url_encode(&eph_pub_raw),
+        enc: b64url_encode(&enc_pqc),
+        pqc_algo: param.algo().to_string(),
+    })
+}
+
+/// Offline recovery (D-022): re-derive the domain backup secret from the backup
+/// file header re-derivation material and the backup **secret** key.
+///
+/// Uses ECDH symmetry — `ECDH(backup_x_priv, eph_pub) == ECDH(eph_priv,
+/// backup_x_pub)` — and ML-KEM decapsulation, so the ephemeral private key and
+/// encapsulation randomness are not needed:
+/// `shared_x = ECDH(backup_x_priv, eph_pub)`, `shared_pq = Decaps(backup_pq_priv, enc)`.
+pub fn deduire_secret_backup_domaine(
+    backup_x_priv: &PKey<Private>,
+    backup_pq_priv: &PKeyRef<Private>,
+    eph_pub_b64: &str,
+    enc_b64: &str,
+) -> Result<[u8; TAILLE_CLE_SECRETE], Error> {
+    if backup_x_priv.id() != Id::X448 {
+        return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
+    }
+
+    let eph_pub_raw = b64url_decode(eph_pub_b64)?;
+    let enc_pqc = b64url_decode(enc_b64)?;
+
+    // ML-KEM decapsulation.
+    let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
+
+    // X448 ECDH against the published ephemeral public key.
+    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, Id::X448)
+        .map_err(Error::Openssl)?;
+    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub)?;
+
+    Ok(kdf_backup(&shared_x, &shared_mlkem))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +841,88 @@ mod tests {
         assert_eq!(id, calculer_backup_key_id(&[0xABu8; 56]));
         // Different keys -> different ids.
         assert_ne!(id, calculer_backup_key_id(&[0xACu8; 56]));
+    }
+
+    #[test]
+    fn backup_wrap_roundtrip_x448_mlkem1024() {
+        let backup_x_prive = PKey::generate_x448().unwrap();
+        let backup_x_pub = cle_publique(&backup_x_prive);
+        let (backup_pq_priv, _pub_der, pub_raw) =
+            kem::generer_mlkem(kem::MlkemParam::Mlkem1024).unwrap();
+
+        let cle = [0x5Cu8; TAILLE_CLE_SECRETE];
+        let entree = chiffrer_cle_secrete_backup(&cle, &backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
+
+        assert_eq!(entree.eph_algo, "x448");
+        assert_eq!(entree.pqc_algo, "mlkem-1024");
+        assert_eq!(b64url_decode(&entree.eph_pub).unwrap().len(), 56); // X448 pub
+        assert_eq!(b64url_decode(&entree.pqc_pub).unwrap().len(), 1568); // ML-KEM-1024 ct
+
+        // JSON wire round-trip (backup_ct is stored as a JSON string).
+        let json = entree.vers_json().unwrap();
+        let parsed = EntreeBackupV1::depuis_json(&json).unwrap();
+        assert_eq!(parsed, entree);
+
+        let decrypted =
+            dechiffrer_cle_secrete_backup(&parsed, &backup_x_prive, backup_pq_priv.as_ref()).unwrap();
+        assert_eq!(cle, decrypted);
+    }
+
+    #[test]
+    fn backup_wrap_rejet_cle_non_x448() {
+        let backup_x_prive = PKey::generate_x25519().unwrap();
+        let backup_x_pub = cle_publique(&backup_x_prive);
+        let cle = [0x00u8; TAILLE_CLE_SECRETE];
+        let err = chiffrer_cle_secrete_backup(&cle, &backup_x_pub, &[0u8; 1568], "mlkem-1024").unwrap_err();
+        assert!(format!("{err:?}").contains("X448"));
+    }
+
+    #[test]
+    fn derivation_secret_domaine_roundtrip() {
+        // System backup keypair (X448 + ML-KEM-1024), as registered in CoreTopologie.
+        let backup_x_prive = PKey::generate_x448().unwrap();
+        let backup_x_pub = cle_publique(&backup_x_prive);
+        let (backup_pq_priv, _pub_der, pub_raw) =
+            kem::generer_mlkem(kem::MlkemParam::Mlkem1024).unwrap();
+
+        // Domain derives its backup secret from the *public* backup key.
+        let derivation =
+            derivar_secret_backup_domaine(&backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
+        assert_eq!(derivation.pqc_algo, "mlkem-1024");
+        assert_eq!(b64url_decode(&derivation.eph_pub).unwrap().len(), 56); // X448 pub
+        assert_eq!(b64url_decode(&derivation.enc).unwrap().len(), 1568); // ML-KEM-1024 ct
+
+        // Offline recovery (D-022): re-derive from header material + backup secret key.
+        let rederive =
+            deduire_secret_backup_domaine(
+                &backup_x_prive,
+                backup_pq_priv.as_ref(),
+                &derivation.eph_pub,
+                &derivation.enc,
+            )
+            .unwrap();
+        assert_eq!(derivation.secret, rederive);
+    }
+
+    #[test]
+    fn derivation_secret_domaine_differe_par_cle() {
+        // Two different backup keys must yield different domain secrets.
+        let backup_x_prive = PKey::generate_x448().unwrap();
+        let backup_x_pub = cle_publique(&backup_x_prive);
+        let (_pq1, _d1, raw1) = kem::generer_mlkem(kem::MlkemParam::Mlkem1024).unwrap();
+        let (_pq2, _d2, raw2) = kem::generer_mlkem(kem::MlkemParam::Mlkem1024).unwrap();
+
+        let d1 = derivar_secret_backup_domaine(&backup_x_pub, &raw1, "mlkem-1024").unwrap();
+        let d2 = derivar_secret_backup_domaine(&backup_x_pub, &raw2, "mlkem-1024").unwrap();
+        assert_ne!(d1.secret, d2.secret);
+    }
+
+    #[test]
+    fn derivation_secret_domaine_rejet_non_x448() {
+        let backup_x_prive = PKey::generate_x25519().unwrap();
+        let backup_x_pub = cle_publique(&backup_x_prive);
+        let err =
+            derivar_secret_backup_domaine(&backup_x_pub, &[0u8; 1568], "mlkem-1024").unwrap_err();
+        assert!(format!("{err:?}").contains("X448"));
     }
 }
