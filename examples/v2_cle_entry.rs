@@ -73,8 +73,8 @@ fn main() {
         "version": entry.version,
         "keyId": entry.keyId,
         "domaines": entry.domaines,
-        "ephPub": entry.ephPub,
-        "ephAlgo": entry.ephAlgo,
+        "ephPub": entry.encPub,
+        "ephAlgo": entry.encAlgo,
         "nonce": entry.nonce,
         "ct": entry.ct,
     });

@@ -57,24 +57,24 @@ pub struct CleEntreeV2 {
     pub version: u8,
     pub domaines: Vec<String>,
     /// Base64url classical ephemeral public key (32B X25519, 56B X448).
-    pub ephPub: String,
+    pub encPub: String,
     /// Classical KEM algorithm: `"x25519"` or `"x448"` (§4.2, D-005).
-    pub ephAlgo: String,
+    pub encAlgo: String,
     /// Base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG-generated, D-004).
     pub nonce: String,
     /// Base64url ChaCha20-Poly1305 ciphertext + tag.
     pub ct: String,
     /// Hybrid only: base64url ML-KEM ciphertext.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub pqcPub: Option<String>,
+    pub pqcEncPub: Option<String>,
     /// Hybrid only: `"mlkem-512"` | `"mlkem-768"` | `"mlkem-1024"`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub pqcAlgo: Option<String>,
+    pub pqcEncAlgo: Option<String>,
 }
 
 impl CleEntreeV2 {
     pub fn est_hybride(&self) -> bool {
-        self.pqcPub.is_some() && self.pqcAlgo.is_some()
+        self.pqcEncPub.is_some() && self.pqcEncAlgo.is_some()
     }
 
     /// Serialize to the wire JSON string.
@@ -251,12 +251,12 @@ pub fn chiffrer_cle_secrete_v2(
         keyId: b64url_encode(&keyid),
         version: CLE_ENTREE_VERSION,
         domaines: domaines.to_vec(),
-        ephPub: b64url_encode(&eph_pub_raw),
-        ephAlgo: eph_algo.to_string(),
+        encPub: b64url_encode(&eph_pub_raw),
+        encAlgo: eph_algo.to_string(),
         nonce: b64url_encode(&nonce_bytes),
         ct: b64url_encode(&ct),
-        pqcPub: None,
-        pqcAlgo: None,
+        pqcEncPub: None,
+        pqcEncAlgo: None,
     })
 }
 
@@ -303,12 +303,12 @@ pub fn chiffrer_cle_secrete_v2_hybride(
         keyId: b64url_encode(&keyid),
         version: CLE_ENTREE_VERSION,
         domaines: domaines.to_vec(),
-        ephPub: b64url_encode(&eph_pub_raw),
-        ephAlgo: eph_algo.to_string(),
+        encPub: b64url_encode(&eph_pub_raw),
+        encAlgo: eph_algo.to_string(),
         nonce: b64url_encode(&nonce_bytes),
         ct: b64url_encode(&ct),
-        pqcPub: Some(b64url_encode(&enc_pqc)),
-        pqcAlgo: Some(param.algo().to_string()),
+        pqcEncPub: Some(b64url_encode(&enc_pqc)),
+        pqcEncAlgo: Some(param.algo().to_string()),
     })
 }
 
@@ -328,10 +328,10 @@ fn valider_et_dechiffrer_champs(
     }
 
     // 1. Verify the keyId signature against the reconstructed payload.
-    let eph_pub_raw = b64url_decode(&entry.ephPub)?;
+    let eph_pub_raw = b64url_decode(&entry.encPub)?;
     verifier_keyid(cle_ed25519_duv, &entry.keyId, &entry.domaines, &eph_pub_raw)?;
 
-    let eph_algo = algo_ephemere_vers_id(&entry.ephAlgo)?;
+    let eph_algo = algo_ephemere_vers_id(&entry.encAlgo)?;
     let nonce = b64url_decode(&entry.nonce)?;
     let ct = b64url_decode(&entry.ct)?;
     if nonce.len() != TAILLE_NONCE {
@@ -402,9 +402,9 @@ pub fn dechiffrer_cle_secrete_v2_hybride(
         return Err(Error::Str("cle_entree: ephAlgo ne correspond pas a la cle privee"));
     }
 
-    let enc_pqc = b64url_decode(entry.pqcPub.as_deref().unwrap_or(""))?;
+    let enc_pqc = b64url_decode(entry.pqcEncPub.as_deref().unwrap_or(""))?;
     // Validate the declared algorithm; decapsuler_pkey enforces the key type.
-    let _param = kem::MlkemParam::from_algo(entry.pqcAlgo.as_deref().unwrap_or(""))?;
+    let _param = kem::MlkemParam::from_algo(entry.pqcEncAlgo.as_deref().unwrap_or(""))?;
 
     // ML-KEM decapsulation, then classical ECDH (order of fields in the KDF is
     // fixed by the design; order of computation here is irrelevant).
@@ -706,8 +706,8 @@ mod tests {
         let entry = chiffrer_cle_secrete_v2(&cle, &recipient, &sk, &domaines()).unwrap();
 
         assert_eq!(entry.version, 2);
-        assert_eq!(entry.ephAlgo, "x25519");
-        assert!(entry.pqcPub.is_none() && entry.pqcAlgo.is_none());
+        assert_eq!(entry.encAlgo, "x25519");
+        assert!(entry.pqcEncPub.is_none() && entry.pqcEncAlgo.is_none());
         // keyId base64url: 64 bytes -> 86 chars, alphabet pur.
         assert_eq!(entry.keyId.len(), 86);
         assert!(entry.keyId.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
@@ -724,7 +724,7 @@ mod tests {
 
         let cle = [0x37u8; TAILLE_CLE_SECRETE];
         let entry = chiffrer_cle_secrete_v2(&cle, &recipient, &sk, &domaines()).unwrap();
-        assert_eq!(entry.ephAlgo, "x448");
+        assert_eq!(entry.encAlgo, "x448");
 
         let decrypted = dechiffrer_cle_secrete_v2(&entry, &recipient_prive, &vk).unwrap();
         assert_eq!(cle, decrypted);
@@ -749,8 +749,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(entry.pqcAlgo.as_deref(), Some("mlkem-768"));
-        let enc_pqc = b64url_decode(entry.pqcPub.as_ref().unwrap()).unwrap();
+        assert_eq!(entry.pqcEncAlgo.as_deref(), Some("mlkem-768"));
+        let enc_pqc = b64url_decode(entry.pqcEncPub.as_ref().unwrap()).unwrap();
         assert_eq!(enc_pqc.len(), 1088); // ML-KEM-768 ciphertext
 
         let decrypted =
@@ -803,7 +803,7 @@ mod tests {
         let cle = [0x00u8; TAILLE_CLE_SECRETE];
 
         let mut entry = chiffrer_cle_secrete_v2(&cle, &recipient, &sk, &domaines()).unwrap();
-        entry.ephPub = b64url_encode(&[0u8; 32]);
+        entry.encPub = b64url_encode(&[0u8; 32]);
         let err = dechiffrer_cle_secrete_v2(&entry, &recipient_prive, &vk).unwrap_err();
         assert!(format!("{err:?}").contains("signature keyId invalide"));
     }
