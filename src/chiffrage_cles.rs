@@ -5,16 +5,18 @@ use flate2::read::{DeflateDecoder, GzDecoder};
 use std::io::{Read, Write};
 use std::sync::Arc;
 // use multibase::Base;
-use openssl::pkey::{PKey, Private};
+use openssl::pkey::{Id, PKey, Private};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as base64_nopad, Engine as _};
+use ed25519_dalek::SigningKey;
 
 use crate::chiffrage::{CleSecrete, FormatChiffrage, optionformatchiffragestr};
+use crate::cle_entree;
 use crate::error::Error;
 use crate::messages_structs::DechiffrageInterMillegrilleOwned;
 use crate::x25519::{chiffrer_asymmetrique_ed25519, dechiffrer_asymmetrique_ed25519};
-use crate::x509::EnveloppeCertificat;
+use crate::x509::{AlgoCleX, EnveloppeCertificat};
 
 const X25519_KEY_LEN: usize = 32;
 
@@ -125,6 +127,72 @@ impl<const C: usize> CleChiffrage for CleChiffrageStruct<C> {
     fn format(&self) -> FormatChiffrage { self.format.clone() }
     fn nonce(&self) -> Option<&String> { self.nonce.as_ref() }
     fn verification(&self) -> Option<&String> { self.verification.as_ref() }
+}
+
+impl CleChiffrageStruct<X25519_KEY_LEN> {
+    /// Wrap the content key for each recipient with V2-aware semantics (D-027).
+    ///
+    /// - Recipient certificate carrying the X-Key extension (OID 1.2.3.4.7,
+    ///   algo `0x01` X25519): a V2 `cle_entree` JSON entry (see
+    ///   [`CleEntreeV2::vers_json`]) — direct ECDH with the dedicated key,
+    ///   keyId signature by the sender's Ed25519 key over
+    ///   `"mg-key-" || json(domaines) || encPub`.
+    /// - Pre-V2 certificate (no extension): legacy 80-byte Ed→X blob
+    ///   (backward compatibility, D-026).
+    ///
+    /// The resulting `cles` map values are therefore base64 (legacy) or JSON
+    /// (leading `{`); receivers discriminate on the first character.
+    pub fn chiffrer_v2(
+        &mut self,
+        cles_publiques: &[&EnveloppeCertificat],
+        sender_ed_priv: &SigningKey,
+        domaines: &[String],
+    ) -> Result<(), Error> {
+        let cles = chiffrer_cles_v2(&self.cle_secrete.0, cles_publiques, sender_ed_priv, domaines)?;
+        self.cles_chiffrees.extend(cles);
+        Ok(())
+    }
+}
+
+/// V2-aware per-recipient wrapping (D-027). See [`CleChiffrageStruct::chiffrer_v2`].
+pub fn chiffrer_cles_v2(
+    cle_secrete: &[u8; 32],
+    cles_publiques: &[&EnveloppeCertificat],
+    sender_ed_priv: &SigningKey,
+    domaines: &[String],
+) -> Result<Vec<FingerprintCleChiffree>, Error> {
+    let mut resultats = Vec::with_capacity(cles_publiques.len());
+    for cle in cles_publiques {
+        let fingerprint = cle.fingerprint()?;
+        let cle_chiffree = match cle.get_x_key()? {
+            Some(x_key) if x_key.algo == AlgoCleX::X25519 => {
+                // V2 path: dedicated X25519 key from the certificate extension.
+                let x_pub = PKey::public_key_from_raw_bytes(&x_key.bytes, Id::X25519)
+                    .map_err(|e| Error::String(format!("chiffrer_cles_v2 Cle publique X25519 invalide : {:?}", e)))?;
+                let entree = cle_entree::chiffrer_cle_secrete_v2(cle_secrete, &x_pub, sender_ed_priv, domaines)?;
+                entree.vers_json()?
+            },
+            Some(_) => {
+                // X448 X-Key: not an entity case (D-012, X448 is backup-only) —
+                // fall back to the legacy wrap.
+                legacy_wrap_cle_secrete(cle_secrete, cle)?
+            },
+            None => {
+                // Pre-V2 certificate: legacy Ed→X conversion (D-026).
+                legacy_wrap_cle_secrete(cle_secrete, cle)?
+            },
+        };
+        resultats.push(FingerprintCleChiffree { fingerprint, cle_chiffree });
+    }
+    Ok(resultats)
+}
+
+/// Legacy 80-byte `[eph_pub | ct+tag]` wrap using the certificate's Ed25519
+/// key (Ed→X conversion). Kept for pre-V2 certificates only.
+fn legacy_wrap_cle_secrete(cle_secrete: &[u8; 32], cle: &EnveloppeCertificat) -> Result<String, Error> {
+    let cle_ed25519_openssl = cle.certificat.public_key()?;
+    let secret_chiffre = chiffrer_asymmetrique_ed25519(cle_secrete, &cle_ed25519_openssl)?;
+    Ok(base64_nopad.encode(secret_chiffre))
 }
 
 pub type CleChiffrageX25519Impl = CleChiffrageStruct<X25519_KEY_LEN>;
@@ -546,4 +614,196 @@ mod chiffrage_mgs4_tests {
         assert_eq!(&cle_secrete.0, cle_bytes);
     }
 
+}
+
+#[cfg(test)]
+mod tests_v2 {
+    // Self-contained round-trips for the V2-aware wrapping (D-027). Unlike the
+    // dev1-file-based fixtures above, these generate everything in-memory.
+    use super::*;
+    use ed25519_dalek::SigningKey as EdSigningKey;
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::x509::{X509Builder, X509NameBuilder};
+    use crate::chiffrage_mgs4::CipherMgs4;
+    use crate::cle_entree;
+    use crate::messages_structs::{
+        MessageMilleGrillesBuilderDefault, MessageMilleGrillesBufferDefault, MessageKind, RoutageMessage,
+    };
+    use crate::x509::{
+        ClePubliqueX, EnveloppeCertificat, EnveloppePrivee, PrivateKeyEncryptionKey,
+    };
+
+    /// Build a self-signed Ed25519 certificate, optionally carrying the X-Key
+    /// extension (OID 1.2.3.4.7, algo 0x01) with the given X25519 key.
+    fn certificat_auto_signe(cle_ed_priv: &PKey<Private>, cle_x_priv: Option<&PKey<Private>>) -> String {
+        let mut nom = X509NameBuilder::new().unwrap();
+        nom.append_entry_by_text("CN", "mg-v2-test").unwrap();
+        let nom = nom.build();
+
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(3).unwrap();
+        builder.set_subject_name(&nom).unwrap();
+        builder.set_issuer_name(&nom).unwrap();
+        builder.set_pubkey(cle_ed_priv).unwrap();
+        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        builder.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        if let Some(x_priv) = cle_x_priv {
+            let raw = x_priv.raw_public_key().unwrap();
+            let cle_x = ClePubliqueX::new(AlgoCleX::X25519, raw).unwrap();
+            builder.append_extension(cle_x.extension_x509().unwrap()).unwrap();
+        }
+        builder.sign(cle_ed_priv, MessageDigest::null()).unwrap();
+        let cert = builder.build();
+        String::from_utf8(cert.to_pem().unwrap()).unwrap()
+    }
+
+    /// Recipient envelope: self-signed cert (+ optional X-Key) with the
+    /// matching private keys in an EnveloppePrivee. Returns the envelope and
+    /// an independent sender SigningKey (signs the message pubkey + keyId).
+    fn destinataire(avec_x_key: bool) -> (EnveloppePrivee, EdSigningKey) {
+        let cle_ed = PKey::generate_ed25519().unwrap();
+        let cle_x = PKey::generate_x25519().unwrap();
+        let x_priv = if avec_x_key { Some(&cle_x) } else { None };
+        let cert_pem = certificat_auto_signe(&cle_ed, x_priv);
+        let enveloppe_pub = EnveloppeCertificat::try_from(cert_pem.as_str()).unwrap();
+
+        // Independent sender signing key — the V2 keyId and message pubkey both
+        // derive from it; it is unrelated to the certificate's Ed25519 key.
+        let mut seed = [0u8; 32];
+        openssl::rand::rand_bytes(&mut seed).unwrap();
+        let signing_key = EdSigningKey::from_bytes(&seed);
+
+        let enveloppe_ca = enveloppe_pub.clone();
+        let enveloppe = EnveloppePrivee::new(
+            enveloppe_pub,
+            enveloppe_ca,
+            cle_ed,
+            PrivateKeyEncryptionKey { algo: AlgoCleX::X25519, key: cle_x },
+            vec![cert_pem.clone()],
+            cert_pem,
+            String::new(),
+            None,
+        );
+        (enveloppe, signing_key)
+    }
+
+    #[test]
+    fn roundtrip_message_v2_xkey() {
+        let contenu = "{\"texte\":\"Le contenu a inclure\"}";
+        let routage = RoutageMessage::for_action("Test", "test");
+        let estampille = chrono::DateTime::from_timestamp(1710338722, 0).unwrap();
+
+        // Sender == recipient (self-signed test envelope).
+        let (enveloppe, sender_sk) = destinataire(true);
+        let cert_pem = enveloppe.enveloppe_pub.chaine_pem().unwrap();
+        let mut certificat: heapless::Vec<&str, 4> = heapless::Vec::new();
+        for c in &cert_pem { certificat.push(c.as_str()).unwrap(); }
+        let enveloppes = vec![enveloppe.enveloppe_pub.as_ref()];
+        let domaines = vec!["Test".to_string()];
+
+        let cipher = CipherMgs4::new().unwrap();
+        let mut buffer: std::vec::Vec<u8> = std::vec::Vec::new();
+        {
+            let message_ref = MessageMilleGrillesBuilderDefault::new(MessageKind::CommandeInterMillegrille, contenu)
+                .estampille(estampille)
+                .signing_key(&sender_sk)
+                .routage(routage)
+                .origine("ORIGINE")
+                .certificat(certificat)
+                .cles_chiffrage(enveloppes)
+                .domaines_chiffrage(domaines)
+                .encrypt_into_alloc(&mut buffer, cipher)
+                .unwrap();
+            assert!(message_ref.dechiffrage.is_some());
+        }
+        // Drop the borrowed ref so `buffer` can be moved into the parse helper.
+
+        // Production receive path: parse to owned — the cles map values are
+        // unescaped String here (serde_json), unlike the borrowed &str path.
+        let buf = MessageMilleGrillesBufferDefault::from(buffer);
+        let message_owned = buf.parse_to_owned().unwrap();
+
+        // The wrapped key must be a V2 JSON entry (D-027).
+        let cles = message_owned.dechiffrage.as_ref().unwrap().cles.as_ref().unwrap();
+        assert_eq!(1, cles.len());
+        let cle_chiffree = cles.values().next().unwrap();
+        assert!(cle_chiffree.starts_with('{'), "entree V2 JSON attendue, recu : {}", &cle_chiffree[..20.min(cle_chiffree.len())]);
+        let entree: cle_entree::CleEntreeV2 = serde_json::from_str(cle_chiffree).unwrap();
+        assert_eq!(2, entree.version);
+        assert_eq!("x25519", entree.encAlgo);
+        assert_eq!(vec!["Test".to_string()], entree.domaines);
+
+        // Full decrypt round trip, owned path (keyId verified vs message pubkey).
+        let data_dechiffre: serde_json::Value = message_owned.dechiffrer(&enveloppe).unwrap();
+        assert_eq!("Le contenu a inclure", data_dechiffre["texte"].as_str().unwrap());
+
+        // The borrowed path must also work via the unescape fallback (D-027).
+        let message_ref = buf.parse().unwrap();
+        let data_borrowed: serde_json::Value = message_ref.dechiffrer(&enveloppe).unwrap();
+        assert_eq!("Le contenu a inclure", data_borrowed["texte"].as_str().unwrap());
+    }
+
+    #[test]
+    fn roundtrip_message_legacy_sans_extension() {
+        let contenu = "{\"texte\":\"Legacy\"}";
+        let routage = RoutageMessage::for_action("Test", "test");
+
+        // Pre-V2 certificate: no X-Key extension -> legacy Ed->X blob.
+        let (enveloppe, sender_sk) = destinataire(false);
+        let cert_pem = enveloppe.enveloppe_pub.chaine_pem().unwrap();
+        let mut certificat: heapless::Vec<&str, 4> = heapless::Vec::new();
+        for c in &cert_pem { certificat.push(c.as_str()).unwrap(); }
+        let enveloppes = vec![enveloppe.enveloppe_pub.as_ref()];
+        let domaines = vec!["Test".to_string()];
+
+        let cipher = CipherMgs4::new().unwrap();
+        let mut buffer: std::vec::Vec<u8> = std::vec::Vec::new();
+        {
+            let message_ref = MessageMilleGrillesBuilderDefault::new(MessageKind::CommandeInterMillegrille, contenu)
+                .signing_key(&sender_sk)
+                .routage(routage)
+                .origine("ORIGINE")
+                .certificat(certificat)
+                .cles_chiffrage(enveloppes)
+                .domaines_chiffrage(domaines)
+                .encrypt_into_alloc(&mut buffer, cipher)
+                .unwrap();
+            assert!(message_ref.dechiffrage.is_some());
+        }
+
+        let buf = MessageMilleGrillesBufferDefault::from(buffer);
+        let message_owned = buf.parse_to_owned().unwrap();
+
+        let cles = message_owned.dechiffrage.as_ref().unwrap().cles.as_ref().unwrap();
+        let cle_chiffree = cles.values().next().unwrap();
+        assert!(!cle_chiffree.starts_with('{'), "blob legacy attendu pour un certificat pre-V2");
+        // Legacy blob: 80 bytes base64-nopad.
+        let decoded = base64_nopad.decode(cle_chiffree).unwrap();
+        assert_eq!(80, decoded.len());
+
+        let data_dechiffre: serde_json::Value = message_owned.dechiffrer(&enveloppe).unwrap();
+        assert_eq!("Legacy", data_dechiffre["texte"].as_str().unwrap());
+    }
+
+    #[test]
+    fn echec_keyid_mauvais_expediteur() {
+        // V2 entry wrapped for sender A must not decrypt with sender B's key.
+        let (enveloppe, _) = destinataire(true);
+        let x_priv = enveloppe.private_encryption_key.key.clone();
+
+        let sk_a = EdSigningKey::from_bytes(&[0x42u8; 32]);
+        let sk_b = EdSigningKey::from_bytes(&[0x43u8; 32]);
+        let x_pub = PKey::public_key_from_raw_bytes(
+            &enveloppe.enveloppe_pub.get_x_key().unwrap().unwrap().bytes, Id::X25519).unwrap();
+
+        let cle = [0xA5u8; 32];
+        let entree = cle_entree::chiffrer_cle_secrete_v2(&cle, &x_pub, &sk_a, &["Test".to_string()]).unwrap();
+
+        // Correct sender: OK.
+        let ok = cle_entree::dechiffrer_cle_secrete_v2(&entree, &x_priv, &sk_a.verifying_key()).unwrap();
+        assert_eq!(cle, ok);
+        // Wrong sender: keyId verification fails closed.
+        assert!(cle_entree::dechiffrer_cle_secrete_v2(&entree, &x_priv, &sk_b.verifying_key()).is_err());
+    }
 }

@@ -13,8 +13,10 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD as base64_nopad, Engine as
 use serde::de::DeserializeOwned;
 use x509_parser::nom::InputIter;
 
+use crate::chiffrage::CleSecrete;
 use crate::chiffrage_cles::{Cipher, CleChiffrageX25519, CleDechiffrageX25519Impl, Decipher};
 use crate::chiffrage_mgs4::DecipherMgs4;
+use crate::cle_entree::{self, CleEntreeV2};
 use crate::ed25519::{MessageId, signer_into, verifier};
 use crate::error::Error;
 use crate::hachages::{HacheurInterne, HacheurBlake2s256};
@@ -85,9 +87,36 @@ pub struct DechiffrageInterMillegrille<'a> {
     pub verification: Option<&'a str>,
 }
 
+/// Reconstruct the sender's Ed25519 VerifyingKey from a message `pubkey`
+/// field (hex-encoded 32 bytes). Returns None when the field is unusable —
+/// V2 entries then fail closed at decryption (D-027).
+fn verifying_key_depuis_pubkey(pubkey_hex: &str) -> Option<VerifyingKey> {
+    let mut buf = [0u8; 32];
+    hex::decode_to_slice(pubkey_hex, &mut buf).ok()?;
+    VerifyingKey::from_bytes(&buf).ok()
+}
+
 impl<'a> DechiffrageInterMillegrille<'a> {
     fn to_cle_dechiffrage(&self, enveloppe_privee: &EnveloppePrivee)
         -> Result<CleDechiffrageX25519Impl, Error>
+    {
+        // Legacy entry point: V2 JSON entries require the sender's Ed25519 key
+        // for keyId verification — use to_cle_dechiffrage_avec_sender when the
+        // message context is available (the dechiffrer methods do).
+        self.to_cle_dechiffrage_avec_sender(enveloppe_privee, None)
+    }
+
+    /// Resolve the content key for this certificate. Accepts both wire formats
+    /// (D-027):
+    /// - V2 `cle_entree` JSON entry (leading `{`): decrypted with the
+    ///   certificate's X25519 private key (`private_encryption_key`), keyId
+    ///   signature verified against `sender_ed_pub` (fail closed when absent);
+    /// - legacy 80-byte Ed→X blob: unchanged path with the Ed25519 private key.
+    fn to_cle_dechiffrage_avec_sender(
+        &self,
+        enveloppe_privee: &EnveloppePrivee,
+        sender_ed_pub: Option<&VerifyingKey>,
+    ) -> Result<CleDechiffrageX25519Impl, Error>
     {
         // Trouver la cle chiffree correspondant a la cle privee.
         let fingerprint = enveloppe_privee.fingerprint()?;
@@ -99,12 +128,16 @@ impl<'a> DechiffrageInterMillegrille<'a> {
             None => Err(Error::Str("into_cle_dechiffrage Section dechiffrage absente"))?
         };
 
-        // Dechiffrer la cle
-        // let cle_chiffree_bytes = multibase::decode(cle_chiffree)?.1;
-        let cle_chiffree_bytes = base64_nopad.decode(cle_chiffree)
-            .map_err(|_| Error::Str("DechiffrageInterMillegrille.to_cle_dechiffrage Erreur base64_nopad.decode"))?;
-        let cle_secrete = dechiffrer_asymmetrique_ed25519(
-            cle_chiffree_bytes.as_slice(), &enveloppe_privee.cle_privee)?;
+        // Dechiffrer la cle — V2 JSON entry ou blob legacy (D-027).
+        let cle_secrete = if cle_chiffree.starts_with('{') {
+            self.dechiffrer_entree_v2(cle_chiffree, enveloppe_privee, sender_ed_pub)?
+        } else {
+            // let cle_chiffree_bytes = multibase::decode(cle_chiffree)?.1;
+            let cle_chiffree_bytes = base64_nopad.decode(cle_chiffree)
+                .map_err(|_| Error::Str("DechiffrageInterMillegrille.to_cle_dechiffrage Erreur base64_nopad.decode"))?;
+            dechiffrer_asymmetrique_ed25519(
+                cle_chiffree_bytes.as_slice(), &enveloppe_privee.cle_privee)?
+        };
 
         // Le nonce/iv/header depend de l'algorithme mais il est toujours requis.
         let nonce = match self.nonce.as_ref() {
@@ -131,6 +164,52 @@ impl<'a> DechiffrageInterMillegrille<'a> {
             nonce: Some(nonce.to_string()),
             verification,
         })
+    }
+
+    /// Decrypt a V2 `cle_entree` JSON entry with this certificate's X25519
+    /// private key, verifying the keyId signature against the sender's
+    /// Ed25519 key (§9.3). Hybrid entries use the ML-KEM private key when
+    /// configured (MLKEMKEYFILE).
+    fn dechiffrer_entree_v2(
+        &self,
+        cle_chiffree: &str,
+        enveloppe_privee: &EnveloppePrivee,
+        sender_ed_pub: Option<&VerifyingKey>,
+    ) -> Result<CleSecreteX25519, Error> {
+        // Owned deserialization (parse_to_owned) unescapes the cles map values,
+        // but borrowed &str deserialization (serde_json_core) leaves JSON escape
+        // sequences intact (it cannot unescape in place). Try the direct parse
+        // first; on failure unescape the JSON string content and retry, so both
+        // paths accept the V2 entry (D-027).
+        let entree: CleEntreeV2 = match serde_json::from_str(cle_chiffree) {
+            Ok(entree) => entree,
+            Err(e_direct) => {
+                let unescaped_result: Result<std::string::String, Error> = JsonUnescapeIter {
+                    s: cle_chiffree.chars(),
+                    remettre_backslash: false,
+                    chars_pending: None,
+                }.collect();
+                let unescaped = unescaped_result?;
+                CleEntreeV2::depuis_json(unescaped.as_str())
+                    .map_err(|e| Error::String(format!("DechiffrageInterMillegrille Erreur parsing entree V2 (direct: {:?}, unescape: {:?})", e_direct, e)))?
+            },
+        };
+
+        let sender = match sender_ed_pub {
+            Some(vk) => vk,
+            None => Err(Error::Str("DechiffrageInterMillegrille Entree V2 recus sans cle publique de l'expediteur — verification keyId impossible"))?,
+        };
+
+        let x_priv = &enveloppe_privee.private_encryption_key.key;
+        let secret = if entree.est_hybride() {
+            let pq = enveloppe_privee.private_post_quantum_encryption_key.as_ref()
+                .ok_or(Error::Str("DechiffrageInterMillegrille Entree V2 hybride sans cle privee ML-KEM configuree (MLKEMKEYFILE)"))?;
+            cle_entree::dechiffrer_cle_secrete_v2_hybride(&entree, x_priv, pq.key.as_ref(), sender)?
+        } else {
+            cle_entree::dechiffrer_cle_secrete_v2(&entree, x_priv, sender)?
+        };
+
+        Ok(CleSecrete(secret))
     }
 
     fn to_cle_dechiffrage_secret(&self, cle_secrete: CleSecreteX25519)
@@ -218,6 +297,16 @@ impl DechiffrageInterMillegrilleOwned {
     {
         let dechiffrage_ref: DechiffrageInterMillegrille = self.try_into()?;
         dechiffrage_ref.to_cle_dechiffrage(enveloppe_privee)
+    }
+
+    /// V2-aware variant (D-027): pass the sender's Ed25519 key (from the
+    /// message `pubkey` field) so V2 JSON entries can have their keyId
+    /// signature verified. Legacy blobs are unaffected.
+    pub fn to_cle_dechiffrage_avec_sender(&self, enveloppe_privee: &EnveloppePrivee, sender_ed_pub: Option<&VerifyingKey>)
+                          -> Result<CleDechiffrageX25519Impl, Error>
+    {
+        let dechiffrage_ref: DechiffrageInterMillegrille = self.try_into()?;
+        dechiffrage_ref.to_cle_dechiffrage_avec_sender(enveloppe_privee, sender_ed_pub)
     }
 
     fn to_cle_dechiffrage_secret(&self, cle_secrete: CleSecreteX25519)
@@ -481,7 +570,10 @@ impl<'a, const C: usize> MessageMilleGrillesRef<'a, C> {
             Some(inner) => inner,
             None => Err(Error::Str("Aucune information de dechiffrage dans le message"))?
         };
-        let cle_dechiffrage = dechiffrage.to_cle_dechiffrage(enveloppe_privee)?;
+        // Reconstruct the sender's Ed25519 key from the message so V2 entries
+        // (D-027) can have their keyId signature verified (§9.3).
+        let sender_ed_pub = verifying_key_depuis_pubkey(self.pubkey);
+        let cle_dechiffrage = dechiffrage.to_cle_dechiffrage_avec_sender(enveloppe_privee, sender_ed_pub.as_ref())?;
         let decipher = DecipherMgs4::new(&cle_dechiffrage)?;
         let data_chiffre = base64_nopad.decode(self.contenu_escaped)
             .map_err(|e| Error::String(format!("MessageMilleGrillesRef.dechiffrer Erreur decodage base64 du contenu : {:?}", e)))?;
@@ -735,7 +827,10 @@ impl MessageMilleGrillesOwned {
             Some(inner) => inner,
             None => Err(Error::Str("Aucune information de dechiffrage dans le message"))?
         };
-        let cle_dechiffrage = dechiffrage.to_cle_dechiffrage(enveloppe_privee)?;
+        // Reconstruct the sender's Ed25519 key from the message so V2 entries
+        // (D-027) can have their keyId signature verified (§9.3).
+        let sender_ed_pub = verifying_key_depuis_pubkey(self.pubkey.as_str());
+        let cle_dechiffrage = dechiffrage.to_cle_dechiffrage_avec_sender(enveloppe_privee, sender_ed_pub.as_ref())?;
         let decipher = DecipherMgs4::new(&cle_dechiffrage)?;
         let data_chiffre = base64_nopad.decode(&self.contenu)
             .map_err(|e| Error::String(format!("MessageMilleGrillesRef.dechiffrer Erreur decodage base64 du contenu : {:?}", e)))?;
@@ -1483,6 +1578,10 @@ pub struct MessageMilleGrillesBuilder<'a, const C: usize> {
     attachements: Option<HashMap<std::string::String, Value>>,
     signing_key: Option<Cow<'a, SigningKey>>,
     cles_chiffrage: Option<std::vec::Vec<&'a EnveloppeCertificat>>,
+    /// Domaines bound into the V2 keyId signature for message content keys
+    /// (D-027). Empty when unset — message-level signature already binds the
+    /// sender and the content.
+    domaines_chiffrage: Option<std::vec::Vec<std::string::String>>,
 }
 
 #[cfg(feature = "alloc")]
@@ -1499,6 +1598,7 @@ impl<'a, const C: usize> MessageMilleGrillesBuilder<'a, C> {
             millegrille: None, attachements: None,
             signing_key: None,
             cles_chiffrage: None,
+            domaines_chiffrage: None,
         }
     }
 
@@ -1518,6 +1618,7 @@ impl<'a, const C: usize> MessageMilleGrillesBuilder<'a, C> {
             millegrille: None, attachements: None,
             signing_key: None,
             cles_chiffrage: None,
+            domaines_chiffrage: None,
         })
     }
 
@@ -1565,6 +1666,13 @@ impl<'a, const C: usize> MessageMilleGrillesBuilder<'a, C> {
 
     pub fn cles_chiffrage(mut self, cles_chiffrage: std::vec::Vec<&'a EnveloppeCertificat>) -> Self {
         self.cles_chiffrage = Some(cles_chiffrage);
+        self
+    }
+
+    /// Domaines bound into the V2 keyId signature for the wrapped content keys
+    /// (D-027). Optional — an empty list is used when unset.
+    pub fn domaines_chiffrage(mut self, domaines: std::vec::Vec<std::string::String>) -> Self {
+        self.domaines_chiffrage = Some(domaines);
         self
     }
 
@@ -1668,7 +1776,25 @@ impl<'a, const C: usize> MessageMilleGrillesBuilder<'a, C> {
         // Prendre le contenu du builder, le compresser et le chiffrer.
         let mut resultat_chiffrage = cipher.to_gz_vec(self.contenu.as_bytes())?;
         if let Some(cles_chiffrage) = self.cles_chiffrage.as_ref() {
-            resultat_chiffrage.cles.chiffrer_x25519(cles_chiffrage.to_owned())?;
+            // V2-aware wrapping (D-027): recipients with an X-Key certificate
+            // extension (OID 1.2.3.4.7) receive V2 cle_entree JSON entries,
+            // pre-V2 recipients keep the legacy Ed→X blob. Requires the sender
+            // signing key (keyId); without it, fall back to the legacy wrap.
+            match self.signing_key.as_ref() {
+                Some(signing_key) => {
+                    let domaines = self.domaines_chiffrage.clone().unwrap_or_default();
+                    let destinataires: std::vec::Vec<&EnveloppeCertificat> = cles_chiffrage.to_owned();
+                    // The V2 primitives operate on 32-byte secrets (X25519 base case).
+                    let secret: &[u8; 32] = resultat_chiffrage.cles.cle_secrete.0.as_slice()
+                        .try_into()
+                        .map_err(|_| Error::Str("encrypt_into_alloc Cle secrete de taille inattendue pour le chiffrage V2"))?;
+                    let cles = crate::chiffrage_cles::chiffrer_cles_v2(secret, destinataires.as_slice(), signing_key, domaines.as_slice())?;
+                    resultat_chiffrage.cles.cles_chiffrees.extend(cles);
+                },
+                None => {
+                    resultat_chiffrage.cles.chiffrer_x25519(cles_chiffrage.to_owned())?;
+                }
+            }
         }
 
         let contenu_base64 = base64_nopad.encode(resultat_chiffrage.ciphertext);
