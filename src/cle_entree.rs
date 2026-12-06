@@ -522,7 +522,10 @@ pub fn chiffrer_cle_secrete_backup(
 
     Ok(EntreeBackupV1 {
         eph_pub: b64url_encode(&eph_pub_raw),
-        eph_algo: "x448".to_string(),
+        // Stamp the algorithm from the backup key itself (§11.4 gate above),
+        // never a hard-coded literal — swift migration to a new classical
+        // algorithm only touches the gate.
+        eph_algo: id_vers_algo_ephemere(backup_x_pub.id())?.to_string(),
         pqc_pub: b64url_encode(&enc_pqc),
         pqc_algo: param.algo().to_string(),
         nonce: b64url_encode(&nonce_bytes),
@@ -590,26 +593,26 @@ fn kdf_backup(shared_x: &[u8], shared_mlkem: &[u8]) -> [u8; 32] {
 ///
 /// The secret is `kdf_backup(shared_x, shared_mlkem)` — identical to the
 /// `data_key` of §11.3 — and is derived (not generated), so it is recoverable
-/// from the backup secret key alone. `eph_pub` / `enc` are the re-derivation
-/// material: they are published in the backup file header so an offline restore
-/// can recompute the secret via ECDH symmetry (D-022) without the ephemeral
-/// private key or the ML-KEM encapsulation randomness.
+/// from the backup secret key alone. `enc_pub` / `pqc_enc_pub` are the
+/// re-derivation material: they are published in the backup file header so an
+/// offline restore can recompute the secret via ECDH symmetry (D-022) without
+/// the ephemeral private key or the ML-KEM encapsulation randomness.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DerivationSecretBackup {
     /// 32-byte domain backup secret.
     pub secret: [u8; TAILLE_CLE_SECRETE],
-    /// Base64url raw X448 ephemeral public key (56 bytes) — header field.
-    pub eph_pub: String,
-    /// Base64url ML-KEM ciphertext — header field.
-    pub enc: String,
-    /// ML-KEM parameter used (`"mlkem-1024"`, …) — header field.
-    pub pqc_algo: String,
+    /// Base64url raw classical ephemeral public key (X448: 56 bytes) — header field.
+    pub enc_pub: String,
+    /// Base64url PQC ciphertext — header field.
+    pub pqc_enc_pub: String,
+    /// PQC parameter used (`"mlkem-1024"`, …) — header field.
+    pub pqc_enc_algo: String,
 }
 
 /// Derive the domain backup secret from the system backup **public** key
 /// (X448 ECDH + ML-KEM encapsulation). Generates a fresh ephemeral X448 keypair
 /// and a fresh ML-KEM encapsulation; returns the secret plus the re-derivation
-/// material (`eph_pub`, `enc`) to publish in the backup header.
+/// material (`enc_pub`, `pqc_enc_pub`) to publish in the backup header.
 ///
 /// `backup_x_pub` must be X448 (§11.4); `backup_pq_pub_raw` is the raw (non-SPKI)
 /// ML-KEM public key as distributed by CoreTopologie.
@@ -636,9 +639,9 @@ pub fn derivar_secret_backup_domaine(
 
     Ok(DerivationSecretBackup {
         secret,
-        eph_pub: b64url_encode(&eph_pub_raw),
-        enc: b64url_encode(&enc_pqc),
-        pqc_algo: param.algo().to_string(),
+        enc_pub: b64url_encode(&eph_pub_raw),
+        pqc_enc_pub: b64url_encode(&enc_pqc),
+        pqc_enc_algo: param.algo().to_string(),
     })
 }
 
@@ -652,15 +655,15 @@ pub fn derivar_secret_backup_domaine(
 pub fn deduire_secret_backup_domaine(
     backup_x_priv: &PKey<Private>,
     backup_pq_priv: &PKeyRef<Private>,
-    eph_pub_b64: &str,
-    enc_b64: &str,
+    enc_pub_b64: &str,
+    pqc_enc_b64: &str,
 ) -> Result<[u8; TAILLE_CLE_SECRETE], Error> {
     if backup_x_priv.id() != Id::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
 
-    let eph_pub_raw = b64url_decode(eph_pub_b64)?;
-    let enc_pqc = b64url_decode(enc_b64)?;
+    let eph_pub_raw = b64url_decode(enc_pub_b64)?;
+    let enc_pqc = b64url_decode(pqc_enc_b64)?;
 
     // ML-KEM decapsulation.
     let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
@@ -888,17 +891,17 @@ mod tests {
         // Domain derives its backup secret from the *public* backup key.
         let derivation =
             derivar_secret_backup_domaine(&backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
-        assert_eq!(derivation.pqc_algo, "mlkem-1024");
-        assert_eq!(b64url_decode(&derivation.eph_pub).unwrap().len(), 56); // X448 pub
-        assert_eq!(b64url_decode(&derivation.enc).unwrap().len(), 1568); // ML-KEM-1024 ct
+        assert_eq!(derivation.pqc_enc_algo, "mlkem-1024");
+        assert_eq!(b64url_decode(&derivation.enc_pub).unwrap().len(), 56); // X448 pub
+        assert_eq!(b64url_decode(&derivation.pqc_enc_pub).unwrap().len(), 1568); // ML-KEM-1024 ct
 
         // Offline recovery (D-022): re-derive from header material + backup secret key.
         let rederive =
             deduire_secret_backup_domaine(
                 &backup_x_prive,
                 backup_pq_priv.as_ref(),
-                &derivation.eph_pub,
-                &derivation.enc,
+                &derivation.enc_pub,
+                &derivation.pqc_enc_pub,
             )
             .unwrap();
         assert_eq!(derivation.secret, rederive);
