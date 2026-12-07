@@ -179,11 +179,13 @@ pub fn derive_ksym_chacha_key(x448_private: &[u8; X448_PRIV_LEN]) -> [u8; CHACHA
 
 // ─── ML-KEM Hybrid Encrypt / Decrypt helpers ──────────────────────────────────
 
-/// ML-KEM encapsulation result for Ksym storage (hybrid encrypt).
+/// ML-KEM encapsulation result for Ksym storage (PQC integrity path).
 ///
-/// Used when storing Ksym to MongoDB: the serialized Ksym key is first
-/// symmetrically encrypted with a random wrapping key, then that wrapping
-/// key is hybrid-encrypted with Ed25519/X25519 AND ML-KEM encapsulate.
+/// Used when storing Ksym to MongoDB: the classical path wraps the serialized
+/// Ksym for the recipient X key (`chiffrer_asymmetrique_x_large`); this PQC
+/// path is an **integrity binding** — the shared secret is stored alongside
+/// the ciphertext and verified at decryption against the decapsulation result
+/// (the ML-KEM private key travels inside the classical-wrapped blob).
 #[derive(Clone, Debug)]
 pub struct EncryptedKsymPayload {
     /// ML-KEM-1024 encapsulation ciphertext (1568 bytes).
@@ -206,10 +208,9 @@ impl EncryptedKsymPayload {
     }
 }
 
-/// Encapsulate a 32-byte symmetric wrapping key using ML-KEM-1024.
-/// Returns the encapsulation payload with ciphertext and shared secret.
+/// ML-KEM encapsulation for the Ksym PQC integrity path.
+/// Returns the encapsulation payload (ciphertext + shared secret).
 pub fn encapsuler_ksym(
-    _wrapping_key: &[u8; CHACHA_KEY_LEN],
     mlkem_pub_raw: &[u8; MLKEM1024_PUB_LEN],
 ) -> Result<EncryptedKsymPayload, Error> {
     let (ct, shared_secret) = kem::encapsuler_raw(MLKEM_PARAM, mlkem_pub_raw)?;
@@ -229,52 +230,64 @@ pub fn decapsuler_ksym(
     kem::decapsuler_der(&priv_der, ciphertext)
 }
 
-// ─── Asymmetric Encrypt / Decrypt (arbitrary-length) ─────────────────────────
+// ─── Asymmetric Encrypt / Decrypt (arbitrary-length, X keys) ─────────────────
 
 use chacha20poly1305::{aead::Aead, XChaCha20Poly1305};
 use chacha20poly1305::aead::Nonce;
 use chacha20poly1305::KeyInit;
 use openssl::derive::Deriver;
 use openssl::pkey::Id;
-use crate::x25519::{convertir_public_ed25519_to_x25519_openssl, convertir_private_ed25519_to_x25519};
 
-/// Asymmetric encryption of arbitrary-length data using Ed25519 public key.
+/// Taille du secret partagé ECDH selon la courbe (32 X25519, 56 X448).
+fn longueur_secret_partage(id: Id) -> Result<usize, Error> {
+    match id {
+        Id::X25519 => Ok(32),
+        Id::X448 => Ok(56),
+        _ => Err(Error::Str("ksym: la cle doit etre X25519 ou X448")),
+    }
+}
+
+/// Asymmetric encryption of arbitrary-length data for a recipient **X key**
+/// (X25519 or X448 — dispatch on the key algorithm, never hard-coded).
 ///
-/// Uses X25519 ECDH to derive a shared secret, then XChaCha20Poly1305 to encrypt.
-/// Nonce is random (D-004).
-/// Output format: `[ephemeral_pub: 32][nonce: 24][ciphertext+tag: var]`
+/// Ephemeral keypair on the recipient curve → ECDH → KDF
+/// `blake2s-256(shared_secret || eph_pub)` → XChaCha20Poly1305. Nonce is
+/// random (D-004).
+/// Output format: `[ephemeral_pub][nonce: 24][ciphertext+tag: var]`
 ///
-/// This is the general-purpose counterpart to `chiffrer_asymmetrique_ed25519`
-/// which is limited to 32-byte secrets.
-pub fn chiffrer_asymmetrique_ed25519_large(
+/// Replaces the Ed25519-based `chiffrer_asymmetrique_ed25519_large`
+/// (structfix issue 9 — Ed25519 is no longer dual-use; the classical wrap
+/// targets the recipient's X key). The algorithm name for the persisted
+/// `enc_algo` field must be stamped by the caller from the key material
+/// (`AlgoCleX::nom()` / the backup key response), never hard-coded.
+pub fn chiffrer_asymmetrique_x_large(
     plaintext: &[u8],
     cle_publique: &PKey<Public>,
 ) -> Result<Vec<u8>, Error> {
-    if cle_publique.id() != Id::ED25519 {
-        return Err(Error::Str("chiffrer_asymmetrique_ed25519_large: cle publique doit être ED25519"));
-    }
+    let id = cle_publique.id();
+    let shared_len = longueur_secret_partage(id)?;
 
-    // Generate ephemeral X25519 keypair
-    let eph_key = PKey::generate_x25519()?;
+    // Ephemeral keypair on the recipient curve.
+    let eph_key = match id {
+        Id::X25519 => PKey::generate_x25519()?,
+        _ => PKey::generate_x448()?,
+    };
     let eph_pub_raw = eph_key.raw_public_key()?;
-
-    // Convert Ed25519 public key to X25519
-    let cle_pub_x25519 = convertir_public_ed25519_to_x25519_openssl(cle_publique)?;
 
     // ECDH: derive shared secret
     let mut deriver = Deriver::new(&eph_key)?;
-    deriver.set_peer(cle_pub_x25519.as_ref())?;
-    let mut shared_secret = [0u8; 32];
+    deriver.set_peer(cle_publique.as_ref())?;
+    let mut shared_secret = vec![0u8; shared_len];
     deriver.derive(&mut shared_secret)?;
 
     // KDF: blake2s-256(shared_secret || eph_pub) -> 32-byte chacha key
-    let mut kdf_input = Vec::with_capacity(32 + 32);
+    let mut kdf_input = Vec::with_capacity(shared_len + eph_pub_raw.len());
     kdf_input.extend_from_slice(&shared_secret);
     kdf_input.extend_from_slice(&eph_pub_raw);
     let mut kdf_output = [0u8; 32];
     hacher_bytes_into(&kdf_input, HachageCode::Blake2s256, &mut kdf_output);
 
-    // Derive nonce: random 24 bytes for XChaCha20 (D-004, replaced old derived-nonce pattern).
+    // Random 24-byte nonce for XChaCha20Poly1305 (D-004).
     let mut nonce_bytes = [0u8; 24];
     openssl::rand::rand_bytes(&mut nonce_bytes).expect("rand_bytes failed");
     let nonce = Nonce::<XChaCha20Poly1305>::from(nonce_bytes);
@@ -282,61 +295,59 @@ pub fn chiffrer_asymmetrique_ed25519_large(
     // Encrypt with XChaCha20Poly1305
     let cipher = XChaCha20Poly1305::new((&kdf_output).into());
     let ciphertext = cipher.encrypt(&nonce, plaintext)
-        .map_err(|e| Error::String(format!("chiffrer_asymmetrique_ed25519_large: encrypt error: {:?}", e)))?;
+        .map_err(|e| Error::String(format!("chiffrer_asymmetrique_x_large: erreur de chiffrement : {:?}", e)))?;
 
-    // Output: [ephemeral_pub: 32][nonce: 24][ciphertext+tag: var]
-    let mut output = Vec::with_capacity(32 + 24 + ciphertext.len());
+    // Output: [ephemeral_pub][nonce: 24][ciphertext+tag: var]
+    let mut output = Vec::with_capacity(eph_pub_raw.len() + 24 + ciphertext.len());
     output.extend_from_slice(&eph_pub_raw);
     output.extend_from_slice(&nonce_bytes);
     output.extend_from_slice(&ciphertext);
     Ok(output)
 }
 
-/// Asymmetric decryption of data produced by `chiffrer_asymmetrique_ed25519_large`.
+/// Asymmetric decryption of data produced by [`chiffrer_asymmetrique_x_large`].
 ///
-/// Input format: `[ephemeral_pub: 32][nonce: 24][ciphertext+tag: var]`
-/// Nonce is random (D-004).
-pub fn dechiffrer_asymmetrique_ed25519_large(
+/// Input format: `[ephemeral_pub][nonce: 24][ciphertext+tag: var]`
+/// The recipient private key selects the curve (X25519 or X448).
+pub fn dechiffrer_asymmetrique_x_large(
     cle_chiffree: &[u8],
     cle_privee: &PKey<Private>,
 ) -> Result<Vec<u8>, Error> {
-    if cle_chiffree.len() < 32 + 24 + 16 { // min: 32+24+16(tag)
-        return Err(Error::Str("dechiffrer_asymmetrique_ed25519_large: données trop courtes"));
+    let id = cle_privee.id();
+    let shared_len = longueur_secret_partage(id)?;
+    let eph_len = if id == Id::X25519 { 32 } else { 56 };
+
+    if cle_chiffree.len() < eph_len + 24 + 16 { // min: eph_pub+24+16(tag)
+        return Err(Error::Str("dechiffrer_asymmetrique_x_large: données trop courtes"));
     }
-    if cle_privee.id() != Id::ED25519 {
-        return Err(Error::Str("dechiffrer_asymmetrique_ed25519_large: cle privée doit être ED25519"));
-    }
 
-    // Extract ephemeral public key
-    let eph_pub_raw = &cle_chiffree[0..32];
-    let nonce_bytes = &cle_chiffree[32..56];
-    let ciphertext = &cle_chiffree[56..];
+    // Extract ephemeral public key, nonce and ciphertext
+    let eph_pub_raw = &cle_chiffree[0..eph_len];
+    let nonce_bytes = &cle_chiffree[eph_len..eph_len + 24];
+    let ciphertext = &cle_chiffree[eph_len + 24..];
 
-    let eph_key = PKey::public_key_from_raw_bytes(eph_pub_raw, Id::X25519)?;
-
-    // Convert Ed25519 private key to X25519
-    let cle_prive_x25519 = convertir_private_ed25519_to_x25519(cle_privee)?;
+    let eph_key = PKey::public_key_from_raw_bytes(eph_pub_raw, id)?;
 
     // ECDH: derive shared secret
-    let mut deriver = Deriver::new(&cle_prive_x25519)?;
+    let mut deriver = Deriver::new(cle_privee)?;
     deriver.set_peer(eph_key.as_ref())?;
-    let mut shared_secret = [0u8; 32];
+    let mut shared_secret = vec![0u8; shared_len];
     deriver.derive(&mut shared_secret)?;
 
     // KDF: blake2s-256(shared_secret || eph_pub) -> 32-byte chacha key
-    let mut kdf_input = Vec::with_capacity(32 + 32);
+    let mut kdf_input = Vec::with_capacity(shared_len + eph_pub_raw.len());
     kdf_input.extend_from_slice(&shared_secret);
     kdf_input.extend_from_slice(eph_pub_raw);
     let mut kdf_output = [0u8; 32];
     hacher_bytes_into(&kdf_input, HachageCode::Blake2s256, &mut kdf_output);
 
     let nonce = Nonce::<XChaCha20Poly1305>::try_from(nonce_bytes)
-        .map_err(|_| Error::Str("dechiffrer_asymmetrique_ed25519_large: nonce invalide"))?;
+        .map_err(|_| Error::Str("dechiffrer_asymmetrique_x_large: nonce invalide"))?;
 
     // Decrypt
     let cipher = XChaCha20Poly1305::new((&kdf_output).into());
     let plaintext = cipher.decrypt(&nonce, ciphertext)
-        .map_err(|e| Error::String(format!("dechiffrer_asymmetrique_ed25519_large: decrypt error: {:?}", e)))?;
+        .map_err(|e| Error::String(format!("dechiffrer_asymmetrique_x_large: erreur de déchiffrement : {:?}", e)))?;
 
     Ok(plaintext)
 }
@@ -411,8 +422,7 @@ mod tests {
     fn encapsuler_decapsuler_ksym_roundtrip() {
         let ksym = CleSecreteHybride::generer().expect("generer");
 
-        let wrapping_key = [0xABu8; CHACHA_KEY_LEN];
-        let payload = encapsuler_ksym(&wrapping_key, &ksym.mlkem_public_key_raw)
+        let payload = encapsuler_ksym(&ksym.mlkem_public_key_raw)
             .expect("encapsuler");
 
         assert_eq!(payload.mlkem_ct.len(), MLKEM_PARAM.ct_len());
@@ -422,6 +432,53 @@ mod tests {
         let shared = decapsuler_ksym(&payload.mlkem_ct, &ksym.mlkem_private_key_pem)
             .expect("decapsuler");
         assert_eq!(shared, payload.mlkem_shared_secret);
+    }
+
+    #[test]
+    fn x_large_roundtrip_x25519() {
+        let pair = PKey::generate_x25519().expect("generate_x25519");
+        let pub_key = PKey::public_key_from_raw_bytes(&pair.raw_public_key().expect("raw"), Id::X25519).expect("public");
+        let plaintext = vec![0xABu8; 6_144]; // serialized-Ksym-sized payload
+
+        let blob = chiffrer_asymmetrique_x_large(&plaintext, &pub_key).expect("chiffrer");
+        // [eph_pub: 32][nonce: 24][ct+tag: var]
+        assert_eq!(blob.len(), 32 + 24 + plaintext.len() + 16);
+
+        let restored = dechiffrer_asymmetrique_x_large(&blob, &pair).expect("dechiffrer");
+        assert_eq!(restored, plaintext);
+    }
+
+    #[test]
+    fn x_large_roundtrip_x448() {
+        let pair = PKey::generate_x448().expect("generate_x448");
+        let pub_key = PKey::public_key_from_raw_bytes(&pair.raw_public_key().expect("raw"), Id::X448).expect("public");
+        let plaintext = vec![0xCDu8; 1_024];
+
+        let blob = chiffrer_asymmetrique_x_large(&plaintext, &pub_key).expect("chiffrer");
+        // [eph_pub: 56][nonce: 24][ct+tag: var]
+        assert_eq!(blob.len(), 56 + 24 + plaintext.len() + 16);
+
+        let restored = dechiffrer_asymmetrique_x_large(&blob, &pair).expect("dechiffrer");
+        assert_eq!(restored, plaintext);
+    }
+
+    #[test]
+    fn x_large_courbes_melees_echouent() {
+        let pair_x25519 = PKey::generate_x25519().expect("generate_x25519");
+        let pair_x448 = PKey::generate_x448().expect("generate_x448");
+        let pub_x25519 = PKey::public_key_from_raw_bytes(&pair_x25519.raw_public_key().expect("raw"), Id::X25519).expect("public");
+
+        let blob = chiffrer_asymmetrique_x_large(&[1u8; 64], &pub_x25519).expect("chiffrer");
+        // Clé privée de la mauvaise courbe → erreur (pas de panic).
+        assert!(dechiffrer_asymmetrique_x_large(&blob, &pair_x448).is_err());
+    }
+
+    #[test]
+    fn x_large_ed25519_refuse() {
+        // Ed25519 n'est plus une cle de chiffrement (dual-use banni, issue 9).
+        let pair = PKey::generate_ed25519().expect("generate_ed25519");
+        let pub_key = PKey::public_key_from_raw_bytes(&pair.raw_public_key().expect("raw"), Id::ED25519).expect("public");
+        assert!(chiffrer_asymmetrique_x_large(&[1u8; 32], &pub_key).is_err());
     }
 
     #[test]
