@@ -10,7 +10,7 @@ use tracing::debug;
 use multibase::{Base, encode};
 
 use crate::chiffrage::{CleSecrete, FormatChiffrage};
-use crate::chiffrage_cles::{Cipher, CipherResult, CleChiffrageStruct, CleChiffrageX25519Impl, CleDechiffrageX25519Impl, Decipher, FingerprintCleChiffree};
+use crate::chiffrage_cles::{Cipher, CipherResult, CleChiffrageStruct, CleChiffrageX25519Impl, CleChiffreeWrap, CleDechiffrageX25519Impl, Decipher, FingerprintCleChiffree};
 use crate::error::Error;
 use crate::hachages::{HacheurBlake2b512, HacheurInterne, HachageMultihash};
 use crate::x25519::{CleDerivee, CleSecreteX25519, deriver_asymetrique_ed25519};
@@ -152,7 +152,7 @@ impl Cipher<32> for CipherMgs4 {
                 // Encoder la cle derivee (peer)
                 // let peer_string = multibase::encode(Base::Base64, cle_derivee.public_peer);
                 let peer_string = base64_nopad.encode(&cle_derivee.public_peer);
-                (cle_derivee.secret, vec![FingerprintCleChiffree {fingerprint, cle_chiffree: peer_string}])
+                (cle_derivee.secret, vec![FingerprintCleChiffree {fingerprint, wrap: CleChiffreeWrap::Legacy(peer_string)}])
             },
             CleSecreteCipher::CleSecrete(cle) => {
                 // Retourner la cle secrete. Aucuns peers/cles publiques.

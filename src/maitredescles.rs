@@ -269,7 +269,16 @@ pub fn generer_cle_avec_ca<D>(domaines: std::vec::Vec<D>, ca: &EnveloppeCertific
 
     let mut map_cles = BTreeMap::new();
     for c in cle_impl.cles_chiffrees.into_iter() {
-        map_cles.insert(c.fingerprint, c.cle_chiffree);
+        // generer_cle_avec_ca utilise le chemin legacy chiffrer_x25519 (D-026) —
+        // les wraps sont donc toujours des blobs legacy.
+        match c.wrap {
+            crate::chiffrage_cles::CleChiffreeWrap::Legacy(blob) => {
+                map_cles.insert(c.fingerprint, blob);
+            },
+            crate::chiffrage_cles::CleChiffreeWrap::V2(_) => {
+                return Err(Error::Str("maitredescles.generer_cle_avec_ca Entree V2 inattendue (chemin legacy)"));
+            },
+        }
     }
 
     let format: &str = cle_impl.format.into();
@@ -277,6 +286,7 @@ pub fn generer_cle_avec_ca<D>(domaines: std::vec::Vec<D>, ca: &EnveloppeCertific
     let dechiffrage = DechiffrageInterMillegrilleOwned {
         cle_id: Some(cle_id.to_string()),
         cles: Some(map_cles),
+        cles_v2: None,  // chemin legacy V1 (D-026) — pas d'entree V2 structuree
         compression: None,
         format: format.to_string(),
         hachage: None,

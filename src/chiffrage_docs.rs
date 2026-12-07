@@ -71,7 +71,18 @@ impl TryFrom<CipherResultVec<32>> for EncryptedDocument {
         let cle = if value.cles.cles_chiffrees.len() > 0 {
             let mut cles = BTreeMap::new();
             for cle in value.cles.cles_chiffrees {
-                cles.insert(cle.fingerprint, cle.cle_chiffree);
+                // Les documents chiffres (EncryptedDocument) utilisent le chemin
+                // legacy V1 (cle derivee / blob Ed->X). Les wraps V2 structures
+                // ne sont pas supportes ici — erreur explicite plutot que
+                // serialisation de l'entree dans une string (structfix §3.4).
+                match cle.wrap {
+                    crate::chiffrage_cles::CleChiffreeWrap::Legacy(blob) => {
+                        cles.insert(cle.fingerprint, blob);
+                    },
+                    crate::chiffrage_cles::CleChiffreeWrap::V2(_) => {
+                        return Err(Error::Str("chiffrage_docs EncryptedDocument: entree de cle V2 non supportee (documents V1 uniquement)"));
+                    },
+                }
             }
             let key_information = KeyInformation { cles: Some(cles), signature: None };
             Some(key_information)
@@ -118,6 +129,7 @@ impl<'a> TryInto<DechiffrageInterMillegrille<'a>> for &'a EncryptedDocument {
         Ok(DechiffrageInterMillegrille {
             cle_id: match &self.cle_id { Some(inner) => Some(inner.as_str()), None => None },
             cles,
+            cles_v2: None,  // documents chiffres: chemin legacy V1 uniquement (structfix §3.4)
             compression: match &self.compression { Some(inner) => Some(inner.as_str()), None => None },
             format: (&self.format).into(),
             hachage: None,

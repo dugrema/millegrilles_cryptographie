@@ -12,7 +12,7 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD as base64_nopad, Engine as
 use ed25519_dalek::SigningKey;
 
 use crate::chiffrage::{CleSecrete, FormatChiffrage, optionformatchiffragestr};
-use crate::cle_entree;
+use crate::cle_entree::{self, CleEntreeV2};
 use crate::error::Error;
 use crate::messages_structs::DechiffrageInterMillegrilleOwned;
 use crate::x25519::{chiffrer_asymmetrique_ed25519, dechiffrer_asymmetrique_ed25519};
@@ -82,14 +82,52 @@ impl CleDechiffrageX25519 for CleDechiffrageX25519Impl {
     }
 }
 
+/// Cle de contenu chiffrree pour un destinataire — discrimination **typee**
+/// (structfix §3.1). Remplace l'ancien `cle_chiffree: String` dont le format
+/// de transmission etait determine par sniffage de contenu
+/// (`starts_with('{')`) pour distinguer les entrees V2 (JSON) des blobs legacy
+/// (base64).
+///
+/// Dans l'enveloppe de message, les entrees V2 sont placees dans la map
+/// `clesV2` (valeur = objet [`CleEntreeV2`] structure) et les blobs legacy
+/// dans la map `cles` (valeur = string base64) — l'appartenance a la map est
+/// le discriminateur, il n'y a plus de sniffage.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum CleChiffreeWrap {
+    /// Legacy pre-V2 : blob Ed->X de 80 octets en base64 no-padding (D-026).
+    Legacy(String),
+    /// Entree de cle V2 (ECDH avec la cle X dediee + signature keyId, D-027).
+    V2(CleEntreeV2),
+}
+
 /// Structure qui conserve une cle chiffree pour un fingerprint de certificat
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg(feature="alloc")]
 pub struct FingerprintCleChiffree {
     /// Fingerprint du certificat correspondant a la cle chiffree.
     pub fingerprint: String,
-    /// Cle chiffree encodee en base64 no padding
-    pub cle_chiffree: String,
+    /// Cle chiffree — entree V2 structuree ou blob legacy (jamais de JSON
+    /// serialise dans une string : structfix §3.4).
+    pub wrap: CleChiffreeWrap,
+}
+
+#[cfg(feature="alloc")]
+impl FingerprintCleChiffree {
+    /// Le blob base64 legacy, si ce wrap est un V1 (D-026).
+    pub fn cle_chiffree_legacy(&self) -> Option<&str> {
+        match &self.wrap {
+            CleChiffreeWrap::Legacy(s) => Some(s.as_str()),
+            CleChiffreeWrap::V2(_) => None,
+        }
+    }
+
+    /// L'entree V2 structuree, si ce wrap est un V2 (D-027).
+    pub fn entree_v2(&self) -> Option<&CleEntreeV2> {
+        match &self.wrap {
+            CleChiffreeWrap::V2(e) => Some(e),
+            CleChiffreeWrap::Legacy(_) => None,
+        }
+    }
 }
 
 pub trait CleChiffrage {
@@ -133,15 +171,16 @@ impl CleChiffrageStruct<X25519_KEY_LEN> {
     /// Wrap the content key for each recipient with V2-aware semantics (D-027).
     ///
     /// - Recipient certificate carrying the X-Key extension (OID 1.2.3.4.7,
-    ///   algo `0x01` X25519): a V2 `cle_entree` JSON entry (see
-    ///   [`CleEntreeV2::vers_json`]) — direct ECDH with the dedicated key,
-    ///   keyId signature by the sender's Ed25519 key over
+    ///   algo `0x01` X25519): a typed [`CleEntreeV2`] entry — direct ECDH with
+    ///   the dedicated key, keyId signature by the sender's Ed25519 key over
     ///   `"mg-key-" || json(domaines) || encPub`.
     /// - Pre-V2 certificate (no extension): legacy 80-byte Ed→X blob
     ///   (backward compatibility, D-026).
     ///
-    /// The resulting `cles` map values are therefore base64 (legacy) or JSON
-    /// (leading `{`); receivers discriminate on the first character.
+    /// The wraps are returned typed ([`CleChiffreeWrap`]) — the entry struct is
+    /// **never** flattened to a JSON string (structfix §3.4). Envelope code
+    /// places V2 entries in the `clesV2` map and legacy blobs in the `cles`
+    /// map; receivers discriminate on map membership, not content sniffing.
     pub fn chiffrer_v2(
         &mut self,
         cles_publiques: &[&EnveloppeCertificat],
@@ -164,25 +203,26 @@ pub fn chiffrer_cles_v2(
     let mut resultats = Vec::with_capacity(cles_publiques.len());
     for cle in cles_publiques {
         let fingerprint = cle.fingerprint()?;
-        let cle_chiffree = match cle.get_x_key()? {
+        let wrap = match cle.get_x_key()? {
             Some(x_key) if x_key.algo == AlgoCleX::X25519 => {
                 // V2 path: dedicated X25519 key from the certificate extension.
+                // The entry struct travels typed (structfix §3.4) — no vers_json().
                 let x_pub = PKey::public_key_from_raw_bytes(&x_key.bytes, Id::X25519)
                     .map_err(|e| Error::String(format!("chiffrer_cles_v2 Cle publique X25519 invalide : {:?}", e)))?;
                 let entree = cle_entree::chiffrer_cle_secrete_v2(cle_secrete, &x_pub, sender_ed_priv, domaines)?;
-                entree.vers_json()?
+                CleChiffreeWrap::V2(entree)
             },
             Some(_) => {
                 // X448 X-Key: not an entity case (D-012, X448 is backup-only) —
                 // fall back to the legacy wrap.
-                legacy_wrap_cle_secrete(cle_secrete, cle)?
+                CleChiffreeWrap::Legacy(legacy_wrap_cle_secrete(cle_secrete, cle)?)
             },
             None => {
                 // Pre-V2 certificate: legacy Ed→X conversion (D-026).
-                legacy_wrap_cle_secrete(cle_secrete, cle)?
+                CleChiffreeWrap::Legacy(legacy_wrap_cle_secrete(cle_secrete, cle)?)
             },
         };
-        resultats.push(FingerprintCleChiffree { fingerprint, cle_chiffree });
+        resultats.push(FingerprintCleChiffree { fingerprint, wrap });
     }
     Ok(resultats)
 }
@@ -213,7 +253,7 @@ impl<const C: usize> CleChiffrageX25519 for CleChiffrageStruct<C> {
 
             // Ajouter au Vec
             let fingerprint = cle.fingerprint()?;
-            self.cles_chiffrees.push(FingerprintCleChiffree {fingerprint, cle_chiffree: secret_chiffre_string} );
+            self.cles_chiffrees.push(FingerprintCleChiffree {fingerprint, wrap: CleChiffreeWrap::Legacy(secret_chiffre_string)} );
         }
         Ok(())
     }
@@ -222,16 +262,24 @@ impl<const C: usize> CleChiffrageX25519 for CleChiffrageStruct<C> {
 impl<const K: usize> Into<DechiffrageInterMillegrilleOwned> for CleChiffrageStruct<K> {
     fn into(self) -> DechiffrageInterMillegrilleOwned {
 
+        // Séparer les wraps legacy (map `cles`, string base64) et les entrees V2
+        // structurees (map `clesV2`, objet) — structfix §3.1: la map de
+        // provenance est le discriminateur, plus de sniffage de contenu.
         let mut cles = BTreeMap::new();
+        let mut cles_v2 = BTreeMap::new();
         for cle in self.cles_chiffrees {
-            cles.insert(cle.fingerprint, cle.cle_chiffree);
+            match cle.wrap {
+                CleChiffreeWrap::Legacy(blob) => { cles.insert(cle.fingerprint, blob); },
+                CleChiffreeWrap::V2(entree) => { cles_v2.insert(cle.fingerprint, entree); },
+            }
         }
 
         let format: &str = self.format.into();
 
         DechiffrageInterMillegrilleOwned {
             cle_id: None,
-            cles: Some(cles),
+            cles: if cles.is_empty() { None } else { Some(cles) },
+            cles_v2: if cles_v2.is_empty() { None } else { Some(cles_v2) },
             compression: None,
             format: format.to_string(),
             hachage: None,
@@ -373,15 +421,24 @@ pub trait CleChiffrageHandler: Send + Sync {
 }
 
 /// Cle secrete serialisee en base64. Cette valeur doit etre transmise via un message
-/// chiffre (e.g. ReponseChiffree ou CommandeInterMillegrilles)
+/// chiffre (e.g. ReponseChiffree ou CommandeInterMillegrilles).
+///
+/// Struct **unique** de serialisation de cle secrete (structfix §2.1 — converge
+/// l'ancien duo `CleSecreteSerialisee` ⇄ `ResponseRequestDechiffrageV2Cle` et
+/// leurs conversions manuelles). Renommages cassants decides:
+/// `cle_secrete_base64` → `secret_base64`, `cle_id` → `keyId` (pour les cles V1
+/// legacy, `keyId` porte l'ancienne valeur `cle_id` — DB doc §8/A1), champ
+/// `signature` retire (obsolete). `format`/`nonce`/`verification` sont conserves
+/// pour les donnees legacy en production (D-026).
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct CleSecreteSerialisee {
-    /// Cle secrete encodee en base64
-    pub cle_secrete_base64: heapless::String<64>,
+    /// Cle secrete dechiffree encodee en base64 no-padding
+    pub secret_base64: heapless::String<64>,
 
-    /// Identificateur de cle
+    /// Identificateur de cle: `keyId` V2 (base64url de la signature Ed25519)
+    /// ou valeur `cle_id` legacy pour les cles V1 (DB doc §8/A1).
     #[zeroize(skip)]
-    pub cle_id: Option<heapless::String<128>>,
+    pub keyId: Option<heapless::String<128>>,
 
     // Les champs suivants sont utilises pour supporter l'ancienne methode de dechiffrage.
 
@@ -403,18 +460,18 @@ pub struct CleSecreteSerialisee {
 impl CleSecreteSerialisee {
 
     pub fn from_cle_secrete<const C: usize, I, S, V>(
-        cle_secrete: CleSecrete<C>, cle_id: Option<I>, format: Option<FormatChiffrage>, nonce: Option<S>, verification: Option<V>
+        cle_secrete: CleSecrete<C>, key_id: Option<I>, format: Option<FormatChiffrage>, nonce: Option<S>, verification: Option<V>
     )
         -> Result<Self, Error>
         where I: AsRef<str>, S: AsRef<str>, V: AsRef<str>
     {
-        let cle_secrete_base64 = base64_nopad.encode(cle_secrete.0).as_str().try_into()
-            .map_err(|_| Error::Str("CleSecreteSerialisee.from_bytes Erreur cle_secrete_base64 (>64 chars)"))?;
+        let secret_base64 = base64_nopad.encode(cle_secrete.0).as_str().try_into()
+            .map_err(|_| Error::Str("CleSecreteSerialisee.from_bytes Erreur secret_base64 (>64 chars)"))?;
 
-        let cle_id = match cle_id {
+        let keyId = match key_id {
             Some(inner) => Some(
                 inner.as_ref().try_into()
-                    .map_err(|_| Error::Str("CleSecreteSerialisee.from_bytes Erreur champ cle_id (>128 chars)"))?
+                    .map_err(|_| Error::Str("CleSecreteSerialisee.from_bytes Erreur champ keyId (>128 chars)"))?
             ),
             None => None
         };
@@ -436,8 +493,8 @@ impl CleSecreteSerialisee {
         };
 
         Ok(Self {
-            cle_secrete_base64,
-            cle_id,
+            secret_base64,
+            keyId,
             format,
             nonce,
             verification,
@@ -446,7 +503,7 @@ impl CleSecreteSerialisee {
 
     pub fn cle_secrete<const C: usize>(&self) -> Result<CleSecrete<C>, Error> {
         // Decoder la cle
-        let mut cle_vec = base64_nopad.decode(&self.cle_secrete_base64)
+        let mut cle_vec = base64_nopad.decode(&self.secret_base64)
             .map_err(|_| Error::Str("CleSecreteSerialisee.cle_secrete Erreur decodage base64"))?;
 
         if cle_vec.len() != C {
@@ -536,7 +593,7 @@ mod chiffrage_mgs4_tests {
             .collect();
 
         let mut cle_dechiffrage = CleDechiffrageStruct::<32> {
-            cle_chiffree: cle_chiffree.iter().next().unwrap().cle_chiffree.clone(),
+            cle_chiffree: cle_chiffree.iter().next().unwrap().cle_chiffree_legacy().unwrap().to_string(),
             cle_secrete: None,
             format: FormatChiffrage::MGS4,
             nonce: None,
@@ -574,7 +631,7 @@ mod chiffrage_mgs4_tests {
         cle_chiffrage.cles_chiffrees.push(FingerprintCleChiffree {
             fingerprint: fingerprint.clone(),
             // cle_chiffree: multibase::encode(Base::Base64, cle_secrete.public_peer)
-            cle_chiffree: base64_nopad.encode(cle_secrete.public_peer)
+            wrap: CleChiffreeWrap::Legacy(base64_nopad.encode(cle_secrete.public_peer))
         });
 
         info!("Cles chiffrees : {:?}", cle_chiffrage.cles_chiffrees);
@@ -585,7 +642,7 @@ mod chiffrage_mgs4_tests {
             .collect();
 
         let mut cle_dechiffrage = CleDechiffrageStruct::<32> {
-            cle_chiffree: cle_chiffree.iter().next().unwrap().cle_chiffree.clone(),
+            cle_chiffree: cle_chiffree.iter().next().unwrap().cle_chiffree_legacy().unwrap().to_string(),
             cle_secrete: None,
             format: FormatChiffrage::MGS4,
             nonce: None,
@@ -604,7 +661,7 @@ mod chiffrage_mgs4_tests {
         let nonce = "abcd1234";
         let verification = "efgh5678";
         let cle = CleSecreteSerialisee::from_cle_secrete(cle_secrete, None::<&str>, Some(FormatChiffrage::MGS4), Some(nonce), Some(verification)).unwrap();
-        assert_eq!("MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE", cle.cle_secrete_base64);
+        assert_eq!("MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE", cle.secret_base64);
         let cle_string = serde_json::to_string(&cle).unwrap();
         info!("Cle serialisee:\n{}", cle_string);
 
@@ -628,7 +685,8 @@ mod tests_v2 {
     use crate::chiffrage_mgs4::CipherMgs4;
     use crate::cle_entree;
     use crate::messages_structs::{
-        MessageMilleGrillesBuilderDefault, MessageMilleGrillesBufferDefault, MessageKind, RoutageMessage,
+        MessageMilleGrillesBuilderDefault, MessageMilleGrillesBufferDefault, MessageKind, MessageValidable,
+        RoutageMessage,
     };
     use crate::x509::{
         ClePubliqueX, EnveloppeCertificat, EnveloppePrivee, PrivateKeyEncryptionKey,
@@ -719,17 +777,19 @@ mod tests_v2 {
         }
         // Drop the borrowed ref so `buffer` can be moved into the parse helper.
 
-        // Production receive path: parse to owned — the cles map values are
-        // unescaped String here (serde_json), unlike the borrowed &str path.
+        // Production receive path: parse to owned.
         let buf = MessageMilleGrillesBufferDefault::from(buffer);
         let message_owned = buf.parse_to_owned().unwrap();
 
-        // The wrapped key must be a V2 JSON entry (D-027).
-        let cles = message_owned.dechiffrage.as_ref().unwrap().cles.as_ref().unwrap();
-        assert_eq!(1, cles.len());
-        let cle_chiffree = cles.values().next().unwrap();
-        assert!(cle_chiffree.starts_with('{'), "entree V2 JSON attendue, recu : {}", &cle_chiffree[..20.min(cle_chiffree.len())]);
-        let entree: cle_entree::CleEntreeV2 = serde_json::from_str(cle_chiffree).unwrap();
+        // The wrapped key must be a typed V2 entry in the `clesV2` map
+        // (D-027, structfix §3.1) — structured object, no JSON-in-string,
+        // no content sniffing. The legacy `cles` map stays absent.
+        let dechiffrage = message_owned.dechiffrage.as_ref().unwrap();
+        assert!(dechiffrage.cles.as_ref().map_or(true, |c| c.is_empty()),
+            "aucune cle legacy attendue pour un certificat avec X-Key");
+        let cles_v2 = dechiffrage.cles_v2.as_ref().unwrap();
+        assert_eq!(1, cles_v2.len());
+        let entree = cles_v2.values().next().unwrap();
         assert_eq!(2, entree.version);
         assert_eq!("x25519", entree.encAlgo);
         assert_eq!(vec!["Test".to_string()], entree.domaines);
@@ -738,8 +798,12 @@ mod tests_v2 {
         let data_dechiffre: serde_json::Value = message_owned.dechiffrer(&enveloppe).unwrap();
         assert_eq!("Le contenu a inclure", data_dechiffre["texte"].as_str().unwrap());
 
-        // The borrowed path must also work via the unescape fallback (D-027).
-        let message_ref = buf.parse().unwrap();
+        // The borrowed path (serde_json_core) must also work: typed entries
+        // deserialize directly — no unescape workaround needed anymore. The
+        // signature check proves the dechiffrage section (with clesV2) hashes
+        // identically on the sender and receiver sides.
+        let mut message_ref = buf.parse().unwrap();
+        message_ref.verifier_signature().unwrap();
         let data_borrowed: serde_json::Value = message_ref.dechiffrer(&enveloppe).unwrap();
         assert_eq!("Le contenu a inclure", data_borrowed["texte"].as_str().unwrap());
     }
@@ -775,15 +839,26 @@ mod tests_v2 {
         let buf = MessageMilleGrillesBufferDefault::from(buffer);
         let message_owned = buf.parse_to_owned().unwrap();
 
-        let cles = message_owned.dechiffrage.as_ref().unwrap().cles.as_ref().unwrap();
+        // Pre-V2 certificate: the wrap lands in the legacy `cles` map (base64
+        // string) — no `clesV2` entry, no content sniffing needed: the map
+        // membership is the discriminator (structfix §3.1).
+        let dechiffrage = message_owned.dechiffrage.as_ref().unwrap();
+        assert!(dechiffrage.cles_v2.is_none(), "aucune entree V2 attendue pour un certificat pre-V2");
+        let cles = dechiffrage.cles.as_ref().unwrap();
+        assert_eq!(1, cles.len());
         let cle_chiffree = cles.values().next().unwrap();
-        assert!(!cle_chiffree.starts_with('{'), "blob legacy attendu pour un certificat pre-V2");
         // Legacy blob: 80 bytes base64-nopad.
         let decoded = base64_nopad.decode(cle_chiffree).unwrap();
         assert_eq!(80, decoded.len());
 
         let data_dechiffre: serde_json::Value = message_owned.dechiffrer(&enveloppe).unwrap();
         assert_eq!("Legacy", data_dechiffre["texte"].as_str().unwrap());
+
+        // Borrowed path: legacy wire format unchanged (D-026), signature verifies.
+        let mut message_ref = buf.parse().unwrap();
+        message_ref.verifier_signature().unwrap();
+        let data_borrowed: serde_json::Value = message_ref.dechiffrer(&enveloppe).unwrap();
+        assert_eq!("Legacy", data_borrowed["texte"].as_str().unwrap());
     }
 
     #[test]

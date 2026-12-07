@@ -70,8 +70,17 @@ pub enum MessageKind {
 pub struct DechiffrageInterMillegrille<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cle_id: Option<&'a str>,
+    /// Wraps legacy pre-V2 (D-026): fingerprint -> blob Ed->X de 80 octets en
+    /// base64 no-padding. Format de transmission inchange. Les entrees V2 ne
+    /// vont **jamais** dans cette map — voir [`DechiffrageInterMillegrille::cles_v2`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cles: Option<FnvIndexMap<&'a str, &'a str, CONST_NOMBRE_CLES_MAX>>,
+    /// Entrees de cle V2 structurees (structfix §3.1, D-027): fingerprint ->
+    /// objet [`CleEntreeV2`] (jamais de JSON serialise dans une string). La
+    /// map de provenance est le discriminateur legacy/V2 — plus de sniffage
+    /// `starts_with('{')`.
+    #[serde(rename = "clesV2", skip_serializing_if = "Option::is_none")]
+    pub cles_v2: Option<FnvIndexMap<&'a str, CleEntreeV2, CONST_NOMBRE_CLES_MAX>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression: Option<&'a str>,
     pub format: &'a str,
@@ -106,37 +115,42 @@ impl<'a> DechiffrageInterMillegrille<'a> {
         self.to_cle_dechiffrage_avec_sender(enveloppe_privee, None)
     }
 
-    /// Resolve the content key for this certificate. Accepts both wire formats
-    /// (D-027):
-    /// - V2 `cle_entree` JSON entry (leading `{`): decrypted with the
-    ///   certificate's X25519 private key (`private_encryption_key`), keyId
-    ///   signature verified against `sender_ed_pub` (fail closed when absent);
-    /// - legacy 80-byte Ed→X blob: unchanged path with the Ed25519 private key.
+    /// Resolve the content key for this certificate. Discrimination **typee**
+    /// (structfix §3.1, D-027) — plus de sniffage de contenu:
+    /// - `clesV2` map (objet [`CleEntreeV2`] structure): dechiffree avec la cle
+    ///   privee X25519 du certificat (`private_encryption_key`), signature
+    ///   keyId verifiee contre `sender_ed_pub` (fail closed when absent);
+    /// - `cles` map (blob legacy base64): chemin inchange avec la cle privee
+    ///   Ed25519 (D-026).
     fn to_cle_dechiffrage_avec_sender(
         &self,
         enveloppe_privee: &EnveloppePrivee,
         sender_ed_pub: Option<&VerifyingKey>,
     ) -> Result<CleDechiffrageX25519Impl, Error>
     {
-        // Trouver la cle chiffree correspondant a la cle privee.
+        // Trouver la cle chiffree correspondant a la cle privee. Les entrees V2
+        // structurees ont la priorite (map `clesV2`), les blobs legacy sont dans
+        // la map `cles` — la map de provenance est le discriminateur.
         let fingerprint = enveloppe_privee.fingerprint()?;
-        let cle_chiffree = match self.cles.as_ref() {
-            Some(inner) => match inner.get(fingerprint.as_str()) {
+        let (cle_secrete, cle_chiffree_repr) = if let Some(cles_v2) = self.cles_v2.as_ref() {
+            if let Some(entree) = cles_v2.get(fingerprint.as_str()) {
+                let secret = self.dechiffrer_entree_v2(entree, enveloppe_privee, sender_ed_pub)?;
+                (secret, entree.keyId.clone())
+            } else if let Some(cle_chiffree) = self.cles.as_ref().and_then(|c| c.get(fingerprint.as_str())) {
+                let secret = self.dechiffrer_blob_legacy(cle_chiffree, enveloppe_privee)?;
+                (secret, cle_chiffree.to_string())
+            } else {
+                Err(Error::String(format!("into_cle_dechiffrage Cle {} absente", fingerprint)))?
+            }
+        } else if let Some(cles) = self.cles.as_ref() {
+            let cle_chiffree = match cles.get(fingerprint.as_str()) {
                 Some(inner) => *inner,
                 None => Err(Error::String(format!("into_cle_dechiffrage Cle {} absente", fingerprint)))?
-            },
-            None => Err(Error::Str("into_cle_dechiffrage Section dechiffrage absente"))?
-        };
-
-        // Dechiffrer la cle — V2 JSON entry ou blob legacy (D-027).
-        let cle_secrete = if cle_chiffree.starts_with('{') {
-            self.dechiffrer_entree_v2(cle_chiffree, enveloppe_privee, sender_ed_pub)?
+            };
+            let secret = self.dechiffrer_blob_legacy(cle_chiffree, enveloppe_privee)?;
+            (secret, cle_chiffree.to_string())
         } else {
-            // let cle_chiffree_bytes = multibase::decode(cle_chiffree)?.1;
-            let cle_chiffree_bytes = base64_nopad.decode(cle_chiffree)
-                .map_err(|_| Error::Str("DechiffrageInterMillegrille.to_cle_dechiffrage Erreur base64_nopad.decode"))?;
-            dechiffrer_asymmetrique_ed25519(
-                cle_chiffree_bytes.as_slice(), &enveloppe_privee.cle_privee)?
+            Err(Error::Str("into_cle_dechiffrage Section dechiffrage absente"))?
         };
 
         // Le nonce/iv/header depend de l'algorithme mais il est toujours requis.
@@ -158,7 +172,7 @@ impl<'a> DechiffrageInterMillegrille<'a> {
         };
 
         Ok(CleDechiffrageX25519Impl {
-            cle_chiffree: cle_chiffree.to_string(),
+            cle_chiffree: cle_chiffree_repr,
             cle_secrete: Some(cle_secrete),
             format: self.format.try_into()?,
             nonce: Some(nonce.to_string()),
@@ -166,35 +180,33 @@ impl<'a> DechiffrageInterMillegrille<'a> {
         })
     }
 
-    /// Decrypt a V2 `cle_entree` JSON entry with this certificate's X25519
-    /// private key, verifying the keyId signature against the sender's
-    /// Ed25519 key (§9.3). Hybrid entries use the ML-KEM private key when
-    /// configured (MLKEMKEYFILE).
-    fn dechiffrer_entree_v2(
+    /// Dechiffrer un blob legacy Ed->X (base64 no-padding, D-026) avec la cle
+    /// privee Ed25519 du certificat. Chemin inchange depuis V1.
+    fn dechiffrer_blob_legacy(
         &self,
         cle_chiffree: &str,
         enveloppe_privee: &EnveloppePrivee,
+    ) -> Result<CleSecreteX25519, Error> {
+        // let cle_chiffree_bytes = multibase::decode(cle_chiffree)?.1;
+        let cle_chiffree_bytes = base64_nopad.decode(cle_chiffree)
+            .map_err(|_| Error::Str("DechiffrageInterMillegrille.to_cle_dechiffrage Erreur base64_nopad.decode"))?;
+        Ok(dechiffrer_asymmetrique_ed25519(
+            cle_chiffree_bytes.as_slice(), &enveloppe_privee.cle_privee)?)
+    }
+
+    /// Decrypt a typed V2 [`CleEntreeV2`] entry (map `clesV2`, structfix §3.1)
+    /// with this certificate's X25519 private key, verifying the keyId
+    /// signature against the sender's Ed25519 key (§9.3). L'entree est deja
+    /// structuree — aucun parsing JSON, aucun workaround d'escape (l'ancien
+    /// retry `JsonUnescapeIter` est supprime: il etait le symptome du
+    /// JSON-in-string). Hybrid entries use the ML-KEM private key when
+    /// configured (MLKEMKEYFILE).
+    fn dechiffrer_entree_v2(
+        &self,
+        entree: &CleEntreeV2,
+        enveloppe_privee: &EnveloppePrivee,
         sender_ed_pub: Option<&VerifyingKey>,
     ) -> Result<CleSecreteX25519, Error> {
-        // Owned deserialization (parse_to_owned) unescapes the cles map values,
-        // but borrowed &str deserialization (serde_json_core) leaves JSON escape
-        // sequences intact (it cannot unescape in place). Try the direct parse
-        // first; on failure unescape the JSON string content and retry, so both
-        // paths accept the V2 entry (D-027).
-        let entree: CleEntreeV2 = match serde_json::from_str(cle_chiffree) {
-            Ok(entree) => entree,
-            Err(e_direct) => {
-                let unescaped_result: Result<std::string::String, Error> = JsonUnescapeIter {
-                    s: cle_chiffree.chars(),
-                    remettre_backslash: false,
-                    chars_pending: None,
-                }.collect();
-                let unescaped = unescaped_result?;
-                CleEntreeV2::depuis_json(unescaped.as_str())
-                    .map_err(|e| Error::String(format!("DechiffrageInterMillegrille Erreur parsing entree V2 (direct: {:?}, unescape: {:?})", e_direct, e)))?
-            },
-        };
-
         let sender = match sender_ed_pub {
             Some(vk) => vk,
             None => Err(Error::Str("DechiffrageInterMillegrille Entree V2 recus sans cle publique de l'expediteur — verification keyId impossible"))?,
@@ -204,9 +216,9 @@ impl<'a> DechiffrageInterMillegrille<'a> {
         let secret = if entree.est_hybride() {
             let pq = enveloppe_privee.private_post_quantum_encryption_key.as_ref()
                 .ok_or(Error::Str("DechiffrageInterMillegrille Entree V2 hybride sans cle privee ML-KEM configuree (MLKEMKEYFILE)"))?;
-            cle_entree::dechiffrer_cle_secrete_v2_hybride(&entree, x_priv, pq.key.as_ref(), sender)?
+            cle_entree::dechiffrer_cle_secrete_v2_hybride(entree, x_priv, pq.key.as_ref(), sender)?
         } else {
-            cle_entree::dechiffrer_cle_secrete_v2(&entree, x_priv, sender)?
+            cle_entree::dechiffrer_cle_secrete_v2(entree, x_priv, sender)?
         };
 
         Ok(CleSecrete(secret))
@@ -256,9 +268,22 @@ impl<'a> Into<DechiffrageInterMillegrilleOwned> for &DechiffrageInterMillegrille
             None => None
         };
 
+        // Entrees V2 structurees — les valeurs sont deja owned (clone).
+        let cles_v2 = match self.cles_v2.as_ref() {
+            Some(inner) => {
+                let mut cles_v2 = BTreeMap::new();
+                for (cle, value) in inner {
+                    cles_v2.insert(cle.to_string(), value.clone());
+                }
+                Some(cles_v2)
+            },
+            None => None
+        };
+
         DechiffrageInterMillegrilleOwned {
             cle_id: match self.cle_id { Some(inner) => Some(inner.to_string()), None => None },
             cles,
+            cles_v2,
             compression: match self.compression { Some(inner) => Some(inner.to_string()), None => None },
             format: self.format.to_string(),
             hachage: match self.hachage { Some(inner) => Some(inner.to_string()), None => None },
@@ -274,8 +299,14 @@ impl<'a> Into<DechiffrageInterMillegrilleOwned> for &DechiffrageInterMillegrille
 pub struct DechiffrageInterMillegrilleOwned {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cle_id: Option<std::string::String>,
+    /// Wraps legacy pre-V2 (D-026): fingerprint -> blob base64. Les entrees V2
+    /// structurees vont dans [`DechiffrageInterMillegrilleOwned::cles_v2`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cles: Option<BTreeMap<std::string::String, std::string::String>>,
+    /// Entrees de cle V2 structurees (structfix §3.1, D-027): fingerprint ->
+    /// objet [`CleEntreeV2`] (jamais de JSON serialise dans une string).
+    #[serde(rename = "clesV2", skip_serializing_if = "Option::is_none")]
+    pub cles_v2: Option<BTreeMap<std::string::String, CleEntreeV2>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression: Option<std::string::String>,
     pub format: std::string::String,
@@ -359,9 +390,25 @@ impl<'a> TryInto<DechiffrageInterMillegrille<'a>> for &'a DechiffrageInterMilleg
             None => None
         };
 
+        // Entrees V2 structurees — les valeurs sont owned, clonees dans la map
+        // borrowee (pas de reference vers le buffer necessaire).
+        let cles_v2 = match &self.cles_v2 {
+            Some(inner) => {
+                let mut cles_v2 = FnvIndexMap::new();
+                for (cle, value) in inner {
+                    if let Err(_) = cles_v2.insert(cle.as_str(), value.clone()) {
+                        Err(Error::Str("try_into Erreur TryInto<DechiffrageInterMillegrille> cles_v2"))?
+                    }
+                }
+                Some(cles_v2)
+            },
+            None => None
+        };
+
         Ok(DechiffrageInterMillegrille {
             cle_id: match &self.cle_id { Some(inner) => Some(inner.as_str()), None => None },
             cles,
+            cles_v2,
             compression: match &self.compression { Some(inner) => Some(inner.as_str()), None => None },
             format: self.format.as_str(),
             hachage: match &self.hachage { Some(inner) => Some(inner.as_str()), None => None },
@@ -1235,19 +1282,22 @@ impl<'a> HacheurMessage<'a> {
     }
 
     fn hacher_dechiffrage(&mut self) -> Result<(), Error> {
-        let mut buffer = [0u8; 2000];
+        // 32 Ko: 8 entrees V2 hybrides (ML-KEM-1024 ~2.4 Ko chacune en base64)
+        // + overhead JSON. Le hash doit etre deterministe: les deux cles sont
+        // triees par fingerprint avant serialisation (ordre d'insertion de
+        // FnvIndexMap/BTreeMap irreleve).
+        let mut buffer = [0u8; 32768];
 
         let mut dechiffrage_copy = match self.dechiffrage.clone() {
             Some(inner) => inner,
             None => return Ok(()) // Rien a faire, on a un espace vide
         };
 
+        // Trier les fingerprints de la map legacy (valeurs Copy).
         if let Some(cles) = dechiffrage_copy.cles.as_mut() {
             if cles.len() > 1 {
-                // Trier fingerprints des cles
                 let mut sorted_keys: Vec<&str, CONST_NOMBRE_CLES_MAX> = cles.keys().map(|k| *k).collect();
                 sorted_keys.sort();
-                // Re-inserer les cles dans le bon ordre
                 let values: FnvIndexMap<&str, &str, CONST_NOMBRE_CLES_MAX> = cles.iter().map(|(k,v)| (*k, *v)).collect();
                 cles.clear();
                 for key in sorted_keys {
@@ -1256,6 +1306,24 @@ impl<'a> HacheurMessage<'a> {
                             cles.insert(key, *inner).map_err(|_| Error::Str("hacher_dechiffrage Erreur mapping cles.insert"))?;
                         },
                         None => Err(Error::Str("hacher_dechiffrage Erreur sort key, valeur introuvable"))?
+                    }
+                }
+            }
+        }
+
+        // Trier les fingerprints de la map V2 structuree (valeurs owned, clone).
+        if let Some(cles_v2) = dechiffrage_copy.cles_v2.as_mut() {
+            if cles_v2.len() > 1 {
+                let mut sorted_keys: Vec<&str, CONST_NOMBRE_CLES_MAX> = cles_v2.keys().map(|k| *k).collect();
+                sorted_keys.sort();
+                let values: FnvIndexMap<&str, CleEntreeV2, CONST_NOMBRE_CLES_MAX> = cles_v2.iter().map(|(k,v)| (*k, v.clone())).collect();
+                cles_v2.clear();
+                for key in sorted_keys {
+                    match values.get(key) {
+                        Some(inner) => {
+                            cles_v2.insert(key, inner.clone()).map_err(|_| Error::Str("hacher_dechiffrage Erreur mapping cles_v2.insert"))?;
+                        },
+                        None => Err(Error::Str("hacher_dechiffrage Erreur sort key cles_v2, valeur introuvable"))?
                     }
                 }
             }
@@ -1800,16 +1868,29 @@ impl<'a, const C: usize> MessageMilleGrillesBuilder<'a, C> {
         let contenu_base64 = base64_nopad.encode(resultat_chiffrage.ciphertext);
         self.contenu = Cow::Owned(contenu_base64);
 
-        let cles: BTreeMap<std::string::String, std::string::String> = resultat_chiffrage.cles.cles_chiffrees
-            .into_iter()
-            .map(|v| (v.fingerprint, v.cle_chiffree))
-            .collect();
+        // Séparer les wraps legacy (map `cles`, string base64) et les entrees V2
+        // structurees (map `clesV2`, objet CleEntreeV2) — structfix §3.1: la map
+        // de provenance est le discriminateur, plus de JSON-in-string ni de
+        // sniffage `starts_with('{')`.
+        let mut cles: BTreeMap<std::string::String, std::string::String> = BTreeMap::new();
+        let mut cles_v2: BTreeMap<std::string::String, CleEntreeV2> = BTreeMap::new();
+        for v in resultat_chiffrage.cles.cles_chiffrees {
+            match v.wrap {
+                crate::chiffrage_cles::CleChiffreeWrap::Legacy(blob) => {
+                    cles.insert(v.fingerprint, blob);
+                },
+                crate::chiffrage_cles::CleChiffreeWrap::V2(entree) => {
+                    cles_v2.insert(v.fingerprint, entree);
+                },
+            }
+        }
 
         let format_str: &str = resultat_chiffrage.cles.format.into();
 
         let dechiffrage = DechiffrageInterMillegrilleOwned {
             cle_id: Some(resultat_chiffrage.hachage_bytes.clone()),
-            cles: Some(cles),
+            cles: if cles.is_empty() { None } else { Some(cles) },
+            cles_v2: if cles_v2.is_empty() { None } else { Some(cles_v2) },
             compression: None,
             format: format_str.to_string(),
             hachage: Some(resultat_chiffrage.hachage_bytes),

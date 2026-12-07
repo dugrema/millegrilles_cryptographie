@@ -5,8 +5,12 @@
 //! `keyId` IS the Ed25519 signature over `"mg-key-" || json(domaines) || ephPub`,
 //! so it serves as both signature and key identifier (domain non-repudiation, §4.4).
 //!
-//! PQC is opt-in per key entry: classical-only entries omit `pqcPub`/`pqcAlgo`;
+//! PQC is opt-in per key entry: classical-only entries omit `pqcEncPub`/`pqcEncAlgo`;
 //! hybrid entries include them (X25519/X448 ECDH + ML-KEM, §9.2/§9.3).
+//!
+//! **Boundary rule (structfix §3.4)**: entry structs are nested values in
+//! envelopes/documents — never serialized to a string and stuffed into a
+//! string field.
 //!
 //! See docs/decisions.md D-001..D-009 for implementation rationale.
 
@@ -48,8 +52,13 @@ pub fn b64url_decode(s: &str) -> Result<Vec<u8>, Error> {
 
 /// Unified V2 key entry, classical or hybrid.
 ///
-/// Field names are camelCase to match the wire format exactly. `pqcPub`/`pqcAlgo`
+/// Field names are camelCase to match the wire format exactly. `pqcEncPub`/`pqcEncAlgo`
 /// are absent for classical-only entries.
+///
+/// **Boundary rule (structfix §3.4)**: this struct is **never** converted to a
+/// string for storage or transport — envelope and persistence code serializes it
+/// as a nested value (`clesV2` map entries, BSON subdocuments). `vers_json()` /
+/// `depuis_json()` exist for logging/debug and legacy compatibility only.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CleEntreeV2 {
     /// Base64url 64-byte Ed25519 signature (also the key identifier).
@@ -77,11 +86,15 @@ impl CleEntreeV2 {
         self.pqcEncPub.is_some() && self.pqcEncAlgo.is_some()
     }
 
-    /// Serialize to the wire JSON string.
+    /// Serialize to a JSON string. **Debug/logging and legacy shims only**
+    /// (structfix §3.4) — envelope and persistence code must nest the struct
+    /// as a value, never embed its serialization in a string field.
     pub fn vers_json(&self) -> Result<String, Error> {
         serde_json::to_string(self).map_err(Error::SerdeJson)
     }
 
+    /// Parse from a JSON string. **Debug/logging and legacy shims only**
+    /// (structfix §3.4).
     pub fn depuis_json(s: &str) -> Result<Self, Error> {
         serde_json::from_str(s).map_err(Error::SerdeJson)
     }
@@ -458,16 +471,26 @@ pub fn calculer_backup_key_id(pub_key_bytes: &[u8]) -> String {
 /// KDF (§11.3): `data_key = BLAKE2s-256(x448_shared || mlkem_shared)`.
 /// Note this differs from the key-entry hybrid KDF (D-004): the backup wrap
 /// does not mix the ciphertext / ephemeral-pub into the KDF input.
+///
+/// Field names use the unified camelCase vocabulary shared with `CleEntreeV2`
+/// (structfix §3.3: `encPub`, `encAlgo`, `pqcEncPub`, `pqcEncAlgo`, `nonce`,
+/// `ct`) — the former snake_case names (`eph_pub`, `pqc_pub`, ...) drifted
+/// from the wire struct and are gone. Storage (KeyMaster CA tables / redo-log)
+/// maps these fields to top-level BinData subdocument fields (DB doc §2.2/A2),
+/// **not** to a JSON string.
+///
+/// **Boundary rule (structfix §3.4)**: never serialized to a string for
+/// storage or transport — `vers_json()`/`depuis_json()` are debug/legacy only.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EntreeBackupV1 {
     /// Base64url X448 ephemeral public key (56 bytes).
-    pub eph_pub: String,
+    pub encPub: String,
     /// Classical KEM algorithm — `"x448"` for the system backup key (§11.4).
-    pub eph_algo: String,
+    pub encAlgo: String,
     /// Base64url ML-KEM ciphertext.
-    pub pqc_pub: String,
+    pub pqcEncPub: String,
     /// ML-KEM parameter, e.g. `"mlkem-1024"` (§11.4).
-    pub pqc_algo: String,
+    pub pqcEncAlgo: String,
     /// Base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG, D-004).
     pub nonce: String,
     /// Base64url ChaCha20-Poly1305 ciphertext + tag of the 32-byte secret.
@@ -475,11 +498,15 @@ pub struct EntreeBackupV1 {
 }
 
 impl EntreeBackupV1 {
-    /// Serialize to the wire JSON string (stored in `backup_ct`).
+    /// Serialize to a JSON string. **Debug/logging and legacy shims only**
+    /// (structfix §3.4) — persistence must nest the struct (BSON subdocument),
+    /// never embed its serialization in a string field.
     pub fn vers_json(&self) -> Result<String, Error> {
         serde_json::to_string(self).map_err(Error::SerdeJson)
     }
 
+    /// Parse from a JSON string. **Debug/logging and legacy shims only**
+    /// (structfix §3.4).
     pub fn depuis_json(s: &str) -> Result<Self, Error> {
         serde_json::from_str(s).map_err(Error::SerdeJson)
     }
@@ -521,13 +548,13 @@ pub fn chiffrer_cle_secrete_backup(
         .map_err(|e| Error::from(e))?;
 
     Ok(EntreeBackupV1 {
-        eph_pub: b64url_encode(&eph_pub_raw),
+        encPub: b64url_encode(&eph_pub_raw),
         // Stamp the algorithm from the backup key itself (§11.4 gate above),
         // never a hard-coded literal — swift migration to a new classical
         // algorithm only touches the gate.
-        eph_algo: id_vers_algo_ephemere(backup_x_pub.id())?.to_string(),
-        pqc_pub: b64url_encode(&enc_pqc),
-        pqc_algo: param.algo().to_string(),
+        encAlgo: id_vers_algo_ephemere(backup_x_pub.id())?.to_string(),
+        pqcEncPub: b64url_encode(&enc_pqc),
+        pqcEncAlgo: param.algo().to_string(),
         nonce: b64url_encode(&nonce_bytes),
         ct: b64url_encode(&ct),
     })
@@ -543,10 +570,10 @@ pub fn dechiffrer_cle_secrete_backup(
     if backup_x_priv.id() != Id::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
-    let _param = kem::MlkemParam::from_algo(&entree.pqc_algo)?;
+    let _param = kem::MlkemParam::from_algo(&entree.pqcEncAlgo)?;
 
-    let eph_pub_raw = b64url_decode(&entree.eph_pub)?;
-    let enc_pqc = b64url_decode(&entree.pqc_pub)?;
+    let eph_pub_raw = b64url_decode(&entree.encPub)?;
+    let enc_pqc = b64url_decode(&entree.pqcEncPub)?;
     let nonce = b64url_decode(&entree.nonce)?;
     let ct = b64url_decode(&entree.ct)?;
     if nonce.len() != TAILLE_NONCE {
@@ -856,12 +883,13 @@ mod tests {
         let cle = [0x5Cu8; TAILLE_CLE_SECRETE];
         let entree = chiffrer_cle_secrete_backup(&cle, &backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
 
-        assert_eq!(entree.eph_algo, "x448");
-        assert_eq!(entree.pqc_algo, "mlkem-1024");
-        assert_eq!(b64url_decode(&entree.eph_pub).unwrap().len(), 56); // X448 pub
-        assert_eq!(b64url_decode(&entree.pqc_pub).unwrap().len(), 1568); // ML-KEM-1024 ct
+        assert_eq!(entree.encAlgo, "x448");
+        assert_eq!(entree.pqcEncAlgo, "mlkem-1024");
+        assert_eq!(b64url_decode(&entree.encPub).unwrap().len(), 56); // X448 pub
+        assert_eq!(b64url_decode(&entree.pqcEncPub).unwrap().len(), 1568); // ML-KEM-1024 ct
 
-        // JSON wire round-trip (backup_ct is stored as a JSON string).
+        // JSON wire round-trip (debug/legacy path only — structfix §3.4:
+        // persistence nests the struct, it never stores its JSON string).
         let json = entree.vers_json().unwrap();
         let parsed = EntreeBackupV1::depuis_json(&json).unwrap();
         assert_eq!(parsed, entree);
