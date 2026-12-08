@@ -59,26 +59,28 @@ pub fn b64url_decode(s: &str) -> Result<Vec<u8>, Error> {
 /// string for storage or transport — envelope and persistence code serializes it
 /// as a nested value (`clesV2` map entries, BSON subdocuments). `vers_json()` /
 /// `depuis_json()` exist for logging/debug and legacy compatibility only.
+/// Important: The fields MUST remain in alphabetical order for message json validation to work in
+/// the Dechiffrage section of the MilleGrilles message.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CleEntreeV2 {
-    /// Base64url 64-byte Ed25519 signature (also the key identifier).
-    pub keyId: String,
-    pub version: u8,
-    pub domaines: Vec<String>,
-    /// Base64url classical ephemeral public key (32B X25519, 56B X448).
-    pub encPub: String,
-    /// Classical KEM algorithm: `"x25519"` or `"x448"` (§4.2, D-005).
-    pub encAlgo: String,
-    /// Base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG-generated, D-004).
-    pub nonce: String,
     /// Base64url ChaCha20-Poly1305 ciphertext + tag.
     pub ct: String,
-    /// Hybrid only: base64url ML-KEM ciphertext.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub pqcEncPub: Option<String>,
+    pub domaines: Vec<String>,
+    /// Classical KEM algorithm: `"x25519"` or `"x448"` (§4.2, D-005).
+    pub encAlgo: String,
+    /// Base64url classical ephemeral public key (32B X25519, 56B X448).
+    pub encPub: String,
+    /// Base64url 64-byte Ed25519 signature (also the key identifier).
+    pub keyId: String,
+    /// Base64url 12-byte ChaCha20-Poly1305 nonce (random, CSPRNG-generated, D-004).
+    pub nonce: String,
     /// Hybrid only: `"mlkem-512"` | `"mlkem-768"` | `"mlkem-1024"`.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub pqcEncAlgo: Option<String>,
+    /// Hybrid only: base64url ML-KEM ciphertext.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pqcEncPub: Option<String>,
+    pub version: u8,
 }
 
 impl CleEntreeV2 {
