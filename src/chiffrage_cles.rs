@@ -218,8 +218,9 @@ pub fn chiffrer_cles_v2(
                 CleChiffreeWrap::Legacy(legacy_wrap_cle_secrete(cle_secrete, cle)?)
             },
             None => {
-                // Pre-V2 certificate: legacy Ed→X conversion (D-026).
-                CleChiffreeWrap::Legacy(legacy_wrap_cle_secrete(cle_secrete, cle)?)
+                // Pre-V2 certificate: legacy Ed→X conversion (D-026). Obsolete and denied.
+                // CleChiffreeWrap::Legacy(legacy_wrap_cle_secrete(cle_secrete, cle)?)
+                return Err(Error::Str("Missing X-Key from certificate"))
             },
         };
         resultats.push(FingerprintCleChiffree { fingerprint, wrap });
@@ -229,10 +230,11 @@ pub fn chiffrer_cles_v2(
 
 /// Legacy 80-byte `[eph_pub | ct+tag]` wrap using the certificate's Ed25519
 /// key (Ed→X conversion). Kept for pre-V2 certificates only.
-fn legacy_wrap_cle_secrete(cle_secrete: &[u8; 32], cle: &EnveloppeCertificat) -> Result<String, Error> {
-    let cle_ed25519_openssl = cle.certificat.public_key()?;
-    let secret_chiffre = chiffrer_asymmetrique_ed25519(cle_secrete, &cle_ed25519_openssl)?;
-    Ok(base64_nopad.encode(secret_chiffre))
+fn legacy_wrap_cle_secrete(_cle_secrete: &[u8; 32], _cle: &EnveloppeCertificat) -> Result<String, Error> {
+    Err(Error::Str("Obsolete"))
+    // let cle_ed25519_openssl = cle.certificat.public_key()?;
+    // let secret_chiffre = chiffrer_asymmetrique_ed25519(cle_secrete, &cle_ed25519_openssl)?;
+    // Ok(base64_nopad.encode(secret_chiffre))
 }
 
 pub type CleChiffrageX25519Impl = CleChiffrageStruct<X25519_KEY_LEN>;
