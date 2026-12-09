@@ -614,6 +614,128 @@ fn kdf_backup(shared_x: &[u8], shared_mlkem: &[u8]) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------------------
+// Arbitrary-length backup wrap (D-037 — Ksym CA entry)
+// ---------------------------------------------------------------------------
+
+/// X448 public key size in bytes (ephemeral, in the packed blob).
+const X448_PUB_LEN: usize = 56;
+/// ChaCha20-Poly1305 tag size in bytes.
+const POLY1305_TAG_LEN: usize = 16;
+
+/// Result of [`chiffrer_payload_backup`] — the two wrap halves, plus the
+/// stamped PQC algorithm. Callers store the halves as separate fields
+/// (e.g. the KeyMaster configuration table's `enc_key` / `pqc_key.ct`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PayloadBackupChiffre {
+    /// Packed classical blob: `[eph_pub_x448: 56][nonce: 12][ct+tag: var]`.
+    pub blob: Vec<u8>,
+    /// ML-KEM encapsulation ciphertext (1568 bytes for ML-KEM-1024).
+    pub enc_pqc: Vec<u8>,
+    /// PQC algorithm — stamped from the parsed parameter, never hard-coded.
+    pub pqc_algo: String,
+}
+
+/// Encrypt an **arbitrary-length** payload to the system backup key using the
+/// true hybrid construction of §11.3 (same as [`chiffrer_cle_secrete_backup`],
+/// minus the 32-byte payload cap): ephemeral X448 ECDH + ML-KEM encapsulation,
+/// `data_key = kdf_backup(shared_x, shared_mlkem) = BLAKE2s-256(x448_shared ||
+/// mlkem_shared)`, ChaCha20-Poly1305 with a random 12-byte nonce.
+///
+/// Used by the KeyMaster for the configuration table's CA entry (D-037): the
+/// serialized Ksym (~6 KB) must be protected such that decryption requires
+/// **both** backup private keys. Fail-closed by construction — there is no
+/// classical-only path: a wrong (or missing) key on either side yields a wrong
+/// KDF input and fails the AEAD tag.
+///
+/// `backup_x_pub` must be X448 (§11.4); `backup_pq_pub_raw` is the raw
+/// (non-SPKI) ML-KEM public key as distributed by CoreTopologie.
+pub fn chiffrer_payload_backup(
+    payload: &[u8],
+    backup_x_pub: &PKey<Public>,
+    backup_pq_pub_raw: &[u8],
+    pqc_algo: &str,
+) -> Result<PayloadBackupChiffre, Error> {
+    if backup_x_pub.id() != Id::X448 {
+        return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
+    }
+    let param = kem::MlkemParam::from_algo(pqc_algo)?;
+
+    // X448 ephemeral keypair + ECDH.
+    let eph = PKey::generate_x448().map_err(Error::Openssl)?;
+    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
+    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub)?;
+
+    // ML-KEM encapsulation.
+    let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
+
+    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+
+    // Random nonce + encrypt (arbitrary length).
+    let mut nonce_bytes = [0u8; TAILLE_NONCE];
+    openssl::rand::rand_bytes(&mut nonce_bytes).expect("rand_bytes failed"); // Random nonce (D-004)
+    let aead = ChaCha20Poly1305::new_from_slice(&data_key).expect("cle de 32 octets");
+    let ct = aead
+        .encrypt(Nonce::<ChaCha20Poly1305>::from_slice(&nonce_bytes), payload)
+        .map_err(|e| Error::from(e))?;
+
+    // Packed blob: [eph_pub][nonce: 12][ct+tag: var].
+    let mut blob = Vec::with_capacity(eph_pub_raw.len() + TAILLE_NONCE + ct.len());
+    blob.extend_from_slice(&eph_pub_raw);
+    blob.extend_from_slice(&nonce_bytes);
+    blob.extend_from_slice(&ct);
+
+    Ok(PayloadBackupChiffre {
+        blob,
+        enc_pqc,
+        pqc_algo: param.algo().to_string(),
+    })
+}
+
+/// Decrypt a payload produced by [`chiffrer_payload_backup`] with the backup
+/// secret key. **Both** private halves are required (D-037): the X448 ECDH and
+/// the ML-KEM decapsulation both feed the KDF — missing or wrong either one
+/// fails the AEAD tag (no classical-only fallback exists).
+///
+/// This is the restore path (D-022, offline recovery).
+///
+/// `blob` format: `[eph_pub_x448: 56][nonce: 12][ct+tag: var]`; `enc_pqc` is
+/// the ML-KEM encapsulation ciphertext.
+pub fn dechiffrer_payload_backup(
+    blob: &[u8],
+    enc_pqc: &[u8],
+    backup_x_priv: &PKey<Private>,
+    backup_pq_priv: &PKeyRef<Private>,
+) -> Result<Vec<u8>, Error> {
+    if backup_x_priv.id() != Id::X448 {
+        return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
+    }
+    if blob.len() < X448_PUB_LEN + TAILLE_NONCE + POLY1305_TAG_LEN {
+        return Err(Error::Str("cle_entree: blob de backup trop court"));
+    }
+
+    // Extract ephemeral public key, nonce and ciphertext.
+    let eph_pub_raw = &blob[..X448_PUB_LEN];
+    let nonce = &blob[X448_PUB_LEN..X448_PUB_LEN + TAILLE_NONCE];
+    let ct = &blob[X448_PUB_LEN + TAILLE_NONCE..];
+
+    // ML-KEM decapsulation (backup ML-KEM private key).
+    let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, enc_pqc)?;
+
+    // X448 ECDH (backup X448 private key) against the published ephemeral key.
+    let eph_pub = PKey::public_key_from_raw_bytes(eph_pub_raw, Id::X448)
+        .map_err(Error::Openssl)?;
+    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub)?;
+
+    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+
+    let aead = ChaCha20Poly1305::new_from_slice(&data_key).expect("cle de 32 octets");
+    aead.decrypt(Nonce::<ChaCha20Poly1305>::from_slice(nonce), ct)
+        .map_err(|e| Error::from(e))
+}
+
+// ---------------------------------------------------------------------------
 // Domain backup secret derivation (§4.0, D-020)
 // ---------------------------------------------------------------------------
 
@@ -956,6 +1078,131 @@ mod tests {
         let backup_x_pub = cle_publique(&backup_x_prive);
         let err =
             derivar_secret_backup_domaine(&backup_x_pub, &[0u8; 1568], "mlkem-1024").unwrap_err();
+        assert!(format!("{err:?}").contains("X448"));
+    }
+
+    // ── D-037: arbitrary-length backup wrap (Ksym CA entry) ─────────────────
+
+    fn backup_keypairs() -> (PKey<Private>, PKey<Public>, PKey<Private>, Vec<u8>) {
+        let backup_x_prive = PKey::generate_x448().unwrap();
+        let backup_x_pub = cle_publique(&backup_x_prive);
+        let (backup_pq_priv, _pub_der, pub_raw) =
+            kem::generer_mlkem(kem::MlkemParam::Mlkem1024).unwrap();
+        (backup_x_prive, backup_x_pub, backup_pq_priv, pub_raw)
+    }
+
+    #[test]
+    fn payload_backup_roundtrip_arbitrary_length() {
+        let (backup_x_prive, backup_x_pub, backup_pq_priv, pub_raw) = backup_keypairs();
+
+        // Serialized-Ksym-sized payload (~6 KB — well past the 32-byte cap).
+        let payload = vec![0xABu8; 6_144];
+        let chiffre =
+            chiffrer_payload_backup(&payload, &backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
+
+        // Stamped from the parsed parameter; blob layout [eph: 56][nonce: 12][ct+tag].
+        assert_eq!(chiffre.pqc_algo, "mlkem-1024");
+        assert_eq!(chiffre.blob.len(), 56 + 12 + payload.len() + 16);
+        assert_eq!(chiffre.enc_pqc.len(), 1568); // ML-KEM-1024 ct
+
+        let dechiffre = dechiffrer_payload_backup(
+            &chiffre.blob,
+            &chiffre.enc_pqc,
+            &backup_x_prive,
+            backup_pq_priv.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(dechiffre, payload);
+    }
+
+    #[test]
+    fn payload_backup_exige_les_deux_cles_privees() {
+        // D-037 core property: the ML-KEM half is NOT decorative — a wrong
+        // ML-KEM private key yields a wrong KDF input and fails the AEAD tag.
+        let (backup_x_prive, backup_x_pub, backup_pq_priv, pub_raw) = backup_keypairs();
+        let (autre_pq_priv, _, _autre_raw) = kem::generer_mlkem(kem::MlkemParam::Mlkem1024).unwrap();
+
+        let payload = vec![0x11u8; 1024];
+        let chiffre =
+            chiffrer_payload_backup(&payload, &backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
+
+        assert!(
+            dechiffrer_payload_backup(
+                &chiffre.blob,
+                &chiffre.enc_pqc,
+                &backup_x_prive,
+                autre_pq_priv.as_ref(),
+            )
+            .is_err(),
+            "mauvaise cle ML-KEM devrait echouer"
+        );
+    }
+
+    #[test]
+    fn payload_backup_echoue_cle_x448_incorrecte() {
+        // A wrong X448 private key fails too — even with the correct ML-KEM key.
+        let (backup_x_prive, backup_x_pub, backup_pq_priv, pub_raw) = backup_keypairs();
+        let autre_x_prive = PKey::generate_x448().unwrap();
+
+        let payload = vec![0x22u8; 1024];
+        let chiffre =
+            chiffrer_payload_backup(&payload, &backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
+
+        assert!(
+            dechiffrer_payload_backup(
+                &chiffre.blob,
+                &chiffre.enc_pqc,
+                &autre_x_prive,
+                backup_pq_priv.as_ref(),
+            )
+            .is_err(),
+            "mauvaise cle X448 devrait echouer"
+        );
+    }
+
+    #[test]
+    fn payload_backup_tamper_echoue() {
+        let (backup_x_prive, backup_x_pub, backup_pq_priv, pub_raw) = backup_keypairs();
+
+        let payload = vec![0x33u8; 256];
+        let chiffre =
+            chiffrer_payload_backup(&payload, &backup_x_pub, &pub_raw, "mlkem-1024").unwrap();
+
+        // Tampered ciphertext -> AEAD failure.
+        let mut blob = chiffre.blob.clone();
+        let last = blob.len() - 1;
+        blob[last] ^= 0xFF;
+        assert!(
+            dechiffrer_payload_backup(&blob, &chiffre.enc_pqc, &backup_x_prive, backup_pq_priv.as_ref())
+                .is_err()
+        );
+
+        // Tampered encapsulation -> wrong shared secret -> AEAD failure.
+        let mut enc = chiffre.enc_pqc.clone();
+        enc[10] ^= 0xFF;
+        assert!(
+            dechiffrer_payload_backup(&chiffre.blob, &enc, &backup_x_prive, backup_pq_priv.as_ref())
+                .is_err()
+        );
+
+        // Truncated blob -> explicit refusal.
+        assert!(
+            dechiffrer_payload_backup(
+                &chiffre.blob[..10],
+                &chiffre.enc_pqc,
+                &backup_x_prive,
+                backup_pq_priv.as_ref()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn payload_backup_rejet_cle_non_x448() {
+        let backup_x_prive = PKey::generate_x25519().unwrap();
+        let backup_x_pub = cle_publique(&backup_x_prive);
+        let err =
+            chiffrer_payload_backup(&[0u8; 64], &backup_x_pub, &[0u8; 1568], "mlkem-1024").unwrap_err();
         assert!(format!("{err:?}").contains("X448"));
     }
 }
