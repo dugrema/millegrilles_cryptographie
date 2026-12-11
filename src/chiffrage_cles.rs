@@ -811,11 +811,14 @@ mod tests_v2 {
     }
 
     #[test]
-    fn roundtrip_message_legacy_sans_extension() {
+    fn echec_chiffrement_certificat_pre_v2_sans_xkey() {
         let contenu = "{\"texte\":\"Legacy\"}";
         let routage = RoutageMessage::for_action("Test", "test");
 
-        // Pre-V2 certificate: no X-Key extension -> legacy Ed->X blob.
+        // Pre-V2 certificate: no X-Key extension. The legacy Ed->X conversion
+        // is blocked (a94b9c6 — dual-use banned, D-026 cleanup): encryption
+        // must fail loud instead of producing a blob that can no longer be
+        // decrypted (the receiver side rejects missing X-Key too).
         let (enveloppe, sender_sk) = destinataire(false);
         let cert_pem = enveloppe.enveloppe_pub.chaine_pem().unwrap();
         let mut certificat: heapless::Vec<&str, 4> = heapless::Vec::new();
@@ -825,42 +828,18 @@ mod tests_v2 {
 
         let cipher = CipherMgs4::new().unwrap();
         let mut buffer: std::vec::Vec<u8> = std::vec::Vec::new();
+        match MessageMilleGrillesBuilderDefault::new(MessageKind::CommandeInterMillegrille, contenu)
+            .signing_key(&sender_sk)
+            .routage(routage)
+            .origine("ORIGINE")
+            .certificat(certificat)
+            .cles_chiffrage(enveloppes)
+            .domaines_chiffrage(domaines)
+            .encrypt_into_alloc(&mut buffer, cipher)
         {
-            let message_ref = MessageMilleGrillesBuilderDefault::new(MessageKind::CommandeInterMillegrille, contenu)
-                .signing_key(&sender_sk)
-                .routage(routage)
-                .origine("ORIGINE")
-                .certificat(certificat)
-                .cles_chiffrage(enveloppes)
-                .domaines_chiffrage(domaines)
-                .encrypt_into_alloc(&mut buffer, cipher)
-                .unwrap();
-            assert!(message_ref.dechiffrage.is_some());
+            Err(e) => assert!(e.to_string().contains("Missing X-Key"), "erreur inattendue: {}", e),
+            Ok(_) => panic!("certificat pre-V2 sans extension X-Key devrait etre refuse (legacy Ed->X bloque)"),
         }
-
-        let buf = MessageMilleGrillesBufferDefault::from(buffer);
-        let message_owned = buf.parse_to_owned().unwrap();
-
-        // Pre-V2 certificate: the wrap lands in the legacy `cles` map (base64
-        // string) — no `clesV2` entry, no content sniffing needed: the map
-        // membership is the discriminator (structfix §3.1).
-        let dechiffrage = message_owned.dechiffrage.as_ref().unwrap();
-        assert!(dechiffrage.cles_v2.is_none(), "aucune entree V2 attendue pour un certificat pre-V2");
-        let cles = dechiffrage.cles.as_ref().unwrap();
-        assert_eq!(1, cles.len());
-        let cle_chiffree = cles.values().next().unwrap();
-        // Legacy blob: 80 bytes base64-nopad.
-        let decoded = base64_nopad.decode(cle_chiffree).unwrap();
-        assert_eq!(80, decoded.len());
-
-        let data_dechiffre: serde_json::Value = message_owned.dechiffrer(&enveloppe).unwrap();
-        assert_eq!("Legacy", data_dechiffre["texte"].as_str().unwrap());
-
-        // Borrowed path: legacy wire format unchanged (D-026), signature verifies.
-        let mut message_ref = buf.parse().unwrap();
-        message_ref.verifier_signature().unwrap();
-        let data_borrowed: serde_json::Value = message_ref.dechiffrer(&enveloppe).unwrap();
-        assert_eq!("Legacy", data_borrowed["texte"].as_str().unwrap());
     }
 
     #[test]
