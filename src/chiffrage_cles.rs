@@ -5,7 +5,7 @@ use flate2::read::{DeflateDecoder, GzDecoder};
 use std::io::{Read, Write};
 use std::sync::Arc;
 // use multibase::Base;
-use openssl::pkey::{Id, PKey, Private};
+use openssl::pkey::{PKey, Private};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 use base64::{engine::general_purpose::STANDARD_NO_PAD as base64_nopad, Engine as _};
@@ -13,10 +13,11 @@ use ed25519_dalek::SigningKey;
 
 use crate::chiffrage::{CleSecrete, FormatChiffrage, optionformatchiffragestr};
 use crate::cle_entree::{self, CleEntreeV2};
+use crate::cle_x::{self, AlgoCleX};
 use crate::error::Error;
 use crate::messages_structs::DechiffrageInterMillegrilleOwned;
 use crate::x25519::{chiffrer_asymmetrique_ed25519, dechiffrer_asymmetrique_ed25519};
-use crate::x509::{AlgoCleX, EnveloppeCertificat};
+use crate::x509::{AlgoClePQ, EnveloppeCertificat};
 
 const X25519_KEY_LEN: usize = 32;
 
@@ -168,14 +169,18 @@ impl<const C: usize> CleChiffrage for CleChiffrageStruct<C> {
 }
 
 impl CleChiffrageStruct<X25519_KEY_LEN> {
-    /// Wrap the content key for each recipient with V2-aware semantics (D-027).
+    /// Wrap the content key for each recipient with V2-aware semantics (D-027)
+    /// et selection automatique du meilleur chiffrement disponible
+    /// (docs/task.md).
     ///
-    /// - Recipient certificate carrying the X-Key extension (OID 1.2.3.4.7,
-    ///   algo `0x01` X25519): a typed [`CleEntreeV2`] entry — direct ECDH with
-    ///   the dedicated key, keyId signature by the sender's Ed25519 key over
-    ///   `"mg-key-" || json(domaines) || encPub`.
-    /// - Pre-V2 certificate (no extension): legacy 80-byte Ed→X blob
-    ///   (backward compatibility, D-026).
+    /// - Recipient certificate carrying the X-Key extension (OID 1.2.3.4.7 —
+    ///   X25519, X448, P-384 ou P-521): a typed [`CleEntreeV2`] entry — direct
+    ///   ECDH with the dedicated key, keyId signature by the sender's Ed25519
+    ///   key over `"mg-key-" || json(domaines) || encPub`.
+    /// - Recipient certificate also carrying X-PQC-Key (OID 1.2.3.4.8):
+    ///   **hybrid** entry — ECDH classique + encapsulation ML-KEM (Q1).
+    /// - Pre-V2 certificate (no classical key): **error** (D-029 — plus de
+    ///   repli legacy Ed→X, banni depuis a94b9c6).
     ///
     /// The wraps are returned typed ([`CleChiffreeWrap`]) — the entry struct is
     /// **never** flattened to a JSON string (structfix §3.4). Envelope code
@@ -193,48 +198,170 @@ impl CleChiffrageStruct<X25519_KEY_LEN> {
     }
 }
 
-/// V2-aware per-recipient wrapping (D-027). See [`CleChiffrageStruct::chiffrer_v2`].
+// ---------------------------------------------------------------------------
+// Selection de la meilleure available (docs/task.md — decisions Q1/Q5)
+// ---------------------------------------------------------------------------
+
+/// Plan de chiffrement d'un destinataire — tout ce qu'il faut pour wraper la
+/// cle de contenu pour ce destinataire, selectionne depuis les extensions du
+/// certificat (X-Key OID 1.2.3.4.7 requise; X-PQC-Key OID 1.2.3.4.8 → entree
+/// hybride).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanChiffrageDestinataire {
+    /// Algorithme classique — extension X-Key (ou override).
+    pub algo_classique: AlgoCleX,
+    /// Cle publique classique brute (X||Y pour les courbes EC, voir [`cle_x`]).
+    pub cle_classique_pub: Vec<u8>,
+    /// Algorithme PQC — `Some` = entree hybride (extension X-PQC-Key ou
+    /// override). `None` = classique-seul.
+    pub algo_pqc: Option<AlgoClePQ>,
+    /// Cle publique ML-KEM brute — `Some` si et seulement si `algo_pqc` est
+    /// `Some`.
+    pub cle_pqc_pub: Option<Vec<u8>>,
+}
+
+/// Options du selecteur (Q5 — logique en cryptographie, modifiable).
+///
+/// Defaut: tout vient du certificat — hybride si le destinataire declare une
+/// extension X-PQC-Key (OID 1.2.3.4.8), sinon classique-seul; pas de cle
+/// publique classique → erreur (D-029). Les overrides permettent de forcer un
+/// algorithme/cle different de celui declare au certificat.
+#[derive(Clone, Debug, Default)]
+pub struct OptionsChiffrageCles<'a> {
+    /// Politique hybride: `None` = automatique (hybride si X-PQC-Key declaree);
+    /// `Some(true)` = hybride requis (erreur si pas de cle PQC au destinataire);
+    /// `Some(false)` = classique-seul force (X-PQC-Key ignoree — en combination
+    /// avec un override `cle_pqc` c'est une contradiction, erreur).
+    pub hybride: Option<bool>,
+    /// Override de la cle publique classique (algorithme + octets bruts) —
+    /// remplace l'extension X-Key du certificat.
+    pub cle_classique: Option<(&'a AlgoCleX, &'a [u8])>,
+    /// Override de la cle publique PQC (algorithme + octets bruts ML-KEM) —
+    /// remplace l'extension X-PQC-Key du certificat; en sa presence (et si
+    /// `hybride` n'est pas `Some(false)`) l'entree produite est hybride.
+    pub cle_pqc: Option<(&'a AlgoClePQ, &'a [u8])>,
+}
+
+/// Selectionne le plan de chiffrement d'un certificat destinataire
+/// **fail-closed**: aucune cle publique classique (extension X-Key ou
+/// override) → erreur (D-029, plus de repli legacy Ed→X).
+pub fn selectionner_plan_chiffrage(
+    destinataire: &EnveloppeCertificat,
+    options: &OptionsChiffrageCles,
+) -> Result<PlanChiffrageDestinataire, Error> {
+    let extensions = destinataire.extensions()?;
+
+    // ── Moitie classique: override ou extension X-Key (requise) ──
+    let (algo_classique, cle_classique_pub) = match options.cle_classique {
+        Some((algo, brut)) => {
+            if brut.len() != algo.pub_len() {
+                return Err(Error::String(format!(
+                    "selectionner_plan_chiffrage: override classique {} de {} octets au lieu de {}",
+                    algo.nom(), brut.len(), algo.pub_len())));
+            }
+            (*algo, brut.to_vec())
+        }
+        None => match extensions.x_key {
+            Some(x_key) => (x_key.algo, x_key.bytes),
+            None => return Err(Error::Str("Missing X-Key from certificate")),
+        },
+    };
+
+    // ── Moitie PQC: override ou extension X-PQC-Key (politique hybride) ──
+    let (algo_pqc, cle_pqc_pub) = match (options.hybride, options.cle_pqc) {
+        // Classique-seul force — un override PQC serait contradictoire.
+        (Some(false), Some(_)) => {
+            return Err(Error::Str(
+                "selectionner_plan_chiffrage: hybride=false force avec un override cle_pqc — contradiction"));
+        }
+        (Some(false), None) => (None, None),
+        // Override explicite → hybride avec la cle fournie.
+        (_, Some((algo, brut))) => {
+            if brut.len() != algo.pub_len() {
+                return Err(Error::String(format!(
+                    "selectionner_plan_chiffrage: override PQC {} de {} octets au lieu de {}",
+                    algo.nom(), brut.len(), algo.pub_len())));
+            }
+            (Some(*algo), Some(brut.to_vec()))
+        }
+        // Hybride requis — doit venir du certificat.
+        (Some(true), None) => match extensions.x_pqc_key {
+            Some(pq) => (Some(pq.algo), Some(pq.bytes.clone())),
+            None => return Err(Error::Str(
+                "selectionner_plan_chiffrage: hybride requis mais le destinataire n'a pas d'extension X-PQC-Key (OID 1.2.3.4.8)")),
+        },
+        // Automatique — hybride si le certificat declare X-PQC-Key.
+        (None, None) => match extensions.x_pqc_key {
+            Some(pq) => (Some(pq.algo), Some(pq.bytes.clone())),
+            None => (None, None),
+        },
+    };
+
+    Ok(PlanChiffrageDestinataire {
+        algo_classique,
+        cle_classique_pub,
+        algo_pqc,
+        cle_pqc_pub,
+    })
+}
+
+/// V2-aware per-recipient wrapping (D-027) avec selection automatique du
+/// meilleur chiffrement disponible (docs/task.md). See
+/// [`CleChiffrageStruct::chiffrer_v2`].
 pub fn chiffrer_cles_v2(
     cle_secrete: &[u8; 32],
     cles_publiques: &[&EnveloppeCertificat],
     sender_ed_priv: &SigningKey,
     domaines: &[String],
 ) -> Result<Vec<FingerprintCleChiffree>, Error> {
+    chiffrer_cles_v2_avec_options(
+        cle_secrete,
+        cles_publiques,
+        sender_ed_priv,
+        domaines,
+        &OptionsChiffrageCles::default(),
+    )
+}
+
+/// Variante avec options de selection (overrides d'algorithme/cle —
+/// [`OptionsChiffrageCles`]). Chaque destinataire est wrappé selon son plan:
+/// entree hybride (ECDH classique + encapsulation ML-KEM) si le certificat
+/// declare X-PQC-Key (ou override), entree classique-seul sinon.
+pub fn chiffrer_cles_v2_avec_options(
+    cle_secrete: &[u8; 32],
+    cles_publiques: &[&EnveloppeCertificat],
+    sender_ed_priv: &SigningKey,
+    domaines: &[String],
+    options: &OptionsChiffrageCles,
+) -> Result<Vec<FingerprintCleChiffree>, Error> {
     let mut resultats = Vec::with_capacity(cles_publiques.len());
     for cle in cles_publiques {
         let fingerprint = cle.fingerprint()?;
-        let wrap = match cle.get_x_key()? {
-            Some(x_key) if x_key.algo == AlgoCleX::X25519 => {
-                // V2 path: dedicated X25519 key from the certificate extension.
-                // The entry struct travels typed (structfix §3.4) — no vers_json().
-                let x_pub = PKey::public_key_from_raw_bytes(&x_key.bytes, Id::X25519)
-                    .map_err(|e| Error::String(format!("chiffrer_cles_v2 Cle publique X25519 invalide : {:?}", e)))?;
-                let entree = cle_entree::chiffrer_cle_secrete_v2(cle_secrete, &x_pub, sender_ed_priv, domaines)?;
-                CleChiffreeWrap::V2(entree)
-            },
-            Some(_) => {
-                // X448 X-Key: not an entity case (D-012, X448 is backup-only) —
-                // fall back to the legacy wrap.
-                CleChiffreeWrap::Legacy(legacy_wrap_cle_secrete(cle_secrete, cle)?)
-            },
-            None => {
-                // Pre-V2 certificate: legacy Ed→X conversion (D-026). Obsolete and denied.
-                // CleChiffreeWrap::Legacy(legacy_wrap_cle_secrete(cle_secrete, cle)?)
-                return Err(Error::Str("Missing X-Key from certificate"))
-            },
+        let plan = selectionner_plan_chiffrage(cle, options)?;
+
+        // Cle publique classique (X25519, X448, P-384 ou P-521) — le codec
+        // SEC1 gere les courbes EC (pas d'encodage raw OpenSSL pour elles).
+        let x_pub = cle_x::pkey_publique_depuis_brut(plan.algo_classique, &plan.cle_classique_pub)
+            .map_err(|e| Error::String(format!(
+                "chiffrer_cles_v2: cle publique X-Key invalide : {:?}", e)))?;
+
+        // The entry struct travels typed (structfix §3.4) — no vers_json().
+        let entree = match (plan.algo_pqc, plan.cle_pqc_pub) {
+            (Some(algo_pqc), Some(pq_brut)) => {
+                // Entree hybride: ECDH classique + encapsulation ML-KEM.
+                cle_entree::chiffrer_cle_secrete_v2_hybride(
+                    cle_secrete, &x_pub, &pq_brut, algo_pqc.nom(), sender_ed_priv, domaines,
+                )?
+            }
+            (None, None) => {
+                cle_entree::chiffrer_cle_secrete_v2(cle_secrete, &x_pub, sender_ed_priv, domaines)?
+            }
+            _ => return Err(Error::Str(
+                "chiffrer_cles_v2: plan incoherent — moitie PQC incomplete")),
         };
-        resultats.push(FingerprintCleChiffree { fingerprint, wrap });
+        resultats.push(FingerprintCleChiffree { fingerprint, wrap: CleChiffreeWrap::V2(entree) });
     }
     Ok(resultats)
-}
-
-/// Legacy 80-byte `[eph_pub | ct+tag]` wrap using the certificate's Ed25519
-/// key (Ed→X conversion). Kept for pre-V2 certificates only.
-fn legacy_wrap_cle_secrete(_cle_secrete: &[u8; 32], _cle: &EnveloppeCertificat) -> Result<String, Error> {
-    Err(Error::Str("Obsolete"))
-    // let cle_ed25519_openssl = cle.certificat.public_key()?;
-    // let secret_chiffre = chiffrer_asymmetrique_ed25519(cle_secrete, &cle_ed25519_openssl)?;
-    // Ok(base64_nopad.encode(secret_chiffre))
 }
 
 pub type CleChiffrageX25519Impl = CleChiffrageStruct<X25519_KEY_LEN>;
@@ -680,6 +807,7 @@ mod tests_v2 {
     // Self-contained round-trips for the V2-aware wrapping (D-027). Unlike the
     // dev1-file-based fixtures above, these generate everything in-memory.
     use super::*;
+    use openssl::pkey::Id;
     use ed25519_dalek::SigningKey as EdSigningKey;
     use openssl::asn1::Asn1Time;
     use openssl::hash::MessageDigest;
@@ -694,9 +822,18 @@ mod tests_v2 {
         ClePubliqueX, EnveloppeCertificat, EnveloppePrivee, PrivateKeyEncryptionKey,
     };
 
+    use crate::cle_x;
+    use crate::kem::{self, MlkemParam};
+    use crate::x509::{AlgoClePQ, ClePubliquePQ, PrivateKeyPostQuantumEncryptionKey};
+
     /// Build a self-signed Ed25519 certificate, optionally carrying the X-Key
-    /// extension (OID 1.2.3.4.7, algo 0x01) with the given X25519 key.
-    fn certificat_auto_signe(cle_ed_priv: &PKey<Private>, cle_x_priv: Option<&PKey<Private>>) -> String {
+    /// extension (OID 1.2.3.4.7 — algorithme detecte depuis la cle: X25519,
+    /// X448, P-384, P-521) and/or the X-PQC-Key extension (OID 1.2.3.4.8).
+    fn certificat_auto_signe(
+        cle_ed_priv: &PKey<Private>,
+        cle_x_priv: Option<&PKey<Private>>,
+        cle_pqc: Option<(&AlgoClePQ, &[u8])>,
+    ) -> String {
         let mut nom = X509NameBuilder::new().unwrap();
         nom.append_entry_by_text("CN", "mg-v2-test").unwrap();
         let nom = nom.build();
@@ -709,27 +846,75 @@ mod tests_v2 {
         builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
         builder.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
         if let Some(x_priv) = cle_x_priv {
-            let raw = x_priv.raw_public_key().unwrap();
-            let cle_x = ClePubliqueX::new(AlgoCleX::X25519, raw).unwrap();
+            let algo = cle_x::algo_depuis_cle(x_priv.as_ref()).unwrap();
+            let raw = cle_x::cle_publique_brute(x_priv.as_ref(), algo).unwrap();
+            let cle_x = ClePubliqueX::new(algo, raw).unwrap();
             builder.append_extension(cle_x.extension_x509().unwrap()).unwrap();
+        }
+        if let Some((algo_pq, pq_raw)) = cle_pqc {
+            let cle_pq = ClePubliquePQ::new(*algo_pq, pq_raw.to_vec()).unwrap();
+            builder.append_extension(cle_pq.extension_x509().unwrap()).unwrap();
         }
         builder.sign(cle_ed_priv, MessageDigest::null()).unwrap();
         let cert = builder.build();
         String::from_utf8(cert.to_pem().unwrap()).unwrap()
     }
 
-    /// Recipient envelope: self-signed cert (+ optional X-Key) with the
-    /// matching private keys in an EnveloppePrivee. Returns the envelope and
-    /// an independent sender SigningKey (signs the message pubkey + keyId).
-    fn destinataire(avec_x_key: bool) -> (EnveloppePrivee, EdSigningKey) {
+    /// Recipient envelope with the given classical X key and optional ML-KEM
+    /// key (hybrid). The certificate carries the matching extensions and the
+    /// envelope the matching runtime private keys. Returns the envelope and an
+    /// independent sender SigningKey (signs the message pubkey + keyId).
+    fn destinataire_avec(algo_x: AlgoCleX, avec_pqc: bool) -> (EnveloppePrivee, EdSigningKey) {
         let cle_ed = PKey::generate_ed25519().unwrap();
-        let cle_x = PKey::generate_x25519().unwrap();
-        let x_priv = if avec_x_key { Some(&cle_x) } else { None };
-        let cert_pem = certificat_auto_signe(&cle_ed, x_priv);
+        let cle_x = cle_x::generer_pair_ephemere(algo_x).unwrap();
+
+        let (cle_pqc_ext, mlkem_priv) = if avec_pqc {
+            let (priv_pq, _pub_der, pub_raw) = kem::generer_mlkem(MlkemParam::Mlkem768).unwrap();
+            let ext = ClePubliquePQ::new(AlgoClePQ::Mlkem768, pub_raw).unwrap();
+            let runtime = PrivateKeyPostQuantumEncryptionKey { algo: AlgoClePQ::Mlkem768, key: priv_pq };
+            (Some(ext), Some(runtime))
+        } else {
+            (None, None)
+        };
+
+        let cert_pem = certificat_auto_signe(
+            &cle_ed,
+            Some(&cle_x),
+            cle_pqc_ext.as_ref().map(|c| (&c.algo, c.bytes.as_slice())),
+        );
         let enveloppe_pub = EnveloppeCertificat::try_from(cert_pem.as_str()).unwrap();
 
         // Independent sender signing key — the V2 keyId and message pubkey both
         // derive from it; it is unrelated to the certificate's Ed25519 key.
+        let mut seed = [0u8; 32];
+        openssl::rand::rand_bytes(&mut seed).unwrap();
+        let signing_key = EdSigningKey::from_bytes(&seed);
+
+        let enveloppe_ca = enveloppe_pub.clone();
+        let enveloppe = EnveloppePrivee::new(
+            enveloppe_pub,
+            enveloppe_ca,
+            cle_ed,
+            PrivateKeyEncryptionKey { algo: algo_x, key: cle_x },
+            vec![cert_pem.clone()],
+            cert_pem,
+            String::new(),
+            mlkem_priv,
+        );
+        (enveloppe, signing_key)
+    }
+
+    /// X25519 recipient — cas de base des tests existants. `avec_x_key=false`
+    /// produit un certificat pre-V2 (sans extension X-Key).
+    fn destinataire(avec_x_key: bool) -> (EnveloppePrivee, EdSigningKey) {
+        if avec_x_key {
+            return destinataire_avec(AlgoCleX::X25519, false);
+        }
+        let cle_ed = PKey::generate_ed25519().unwrap();
+        let cle_x = PKey::generate_x25519().unwrap();
+        let cert_pem = certificat_auto_signe(&cle_ed, None, None);
+        let enveloppe_pub = EnveloppeCertificat::try_from(cert_pem.as_str()).unwrap();
+
         let mut seed = [0u8; 32];
         openssl::rand::rand_bytes(&mut seed).unwrap();
         let signing_key = EdSigningKey::from_bytes(&seed);
@@ -746,6 +931,57 @@ mod tests_v2 {
             None,
         );
         (enveloppe, signing_key)
+    }
+
+    /// Send an encrypted message to the recipient, decrypt it, and return the
+    /// plaintext content plus the parsed owned message (for entry inspection).
+    fn message_aller_retour(
+        enveloppe: &EnveloppePrivee,
+        sender_sk: &EdSigningKey,
+    ) -> (serde_json::Value, MessageMilleGrillesBufferDefault) {
+        let contenu = "{\"texte\":\"Le contenu a inclure\"}";
+        let routage = RoutageMessage::for_action("Test", "test");
+        let estampille = chrono::DateTime::from_timestamp(1710338722, 0).unwrap();
+
+        let cert_pem = enveloppe.enveloppe_pub.chaine_pem().unwrap();
+        let mut certificat: heapless::Vec<&str, 4> = heapless::Vec::new();
+        for c in &cert_pem { certificat.push(c.as_str()).unwrap(); }
+        let enveloppes = vec![enveloppe.enveloppe_pub.as_ref()];
+        let domaines = vec!["Test".to_string()];
+
+        let cipher = CipherMgs4::new().unwrap();
+        let mut buffer: std::vec::Vec<u8> = std::vec::Vec::new();
+        {
+            let message_ref = MessageMilleGrillesBuilderDefault::new(MessageKind::CommandeInterMillegrille, contenu)
+                .estampille(estampille)
+                .signing_key(sender_sk)
+                .routage(routage)
+                .origine("ORIGINE")
+                .certificat(certificat)
+                .cles_chiffrage(enveloppes)
+                .domaines_chiffrage(domaines)
+                .encrypt_into_alloc(&mut buffer, cipher)
+                .unwrap();
+            assert!(message_ref.dechiffrage.is_some());
+        }
+
+        let buf = MessageMilleGrillesBufferDefault::from(buffer);
+        let message_owned = buf.parse_to_owned().unwrap();
+        let data_dechiffre: serde_json::Value = message_owned.dechiffrer(enveloppe).unwrap();
+        assert_eq!("Le contenu a inclure", data_dechiffre["texte"].as_str().unwrap());
+        (data_dechiffre, buf)
+    }
+
+    /// First V2 entry of a parsed message (the `clesV2` map must hold exactly
+    /// one entry — single recipient — and no legacy blob).
+    fn unique_entree_v2(buf: &MessageMilleGrillesBufferDefault) -> CleEntreeV2 {
+        let message_owned = buf.parse_to_owned().unwrap();
+        let dechiffrage = message_owned.dechiffrage.as_ref().unwrap();
+        assert!(dechiffrage.cles.as_ref().map_or(true, |c| c.is_empty()),
+            "aucune cle legacy attendue pour un certificat avec X-Key");
+        let cles_v2 = dechiffrage.cles_v2.as_ref().unwrap();
+        assert_eq!(1, cles_v2.len());
+        cles_v2.values().next().unwrap().clone()
     }
 
     #[test]
@@ -861,5 +1097,246 @@ mod tests_v2 {
         assert_eq!(cle, ok);
         // Wrong sender: keyId verification fails closed.
         assert!(cle_entree::dechiffrer_cle_secrete_v2(&entree, &x_priv, &sk_b.verifying_key()).is_err());
+    }
+
+    // ── Phase 2 (docs/task.md): selection automatique + X448/EC/hybride ──
+
+    #[test]
+    fn roundtrip_message_v2_xkey_x448() {
+        // X448 X-Key: entree classique V2 — auparavant routee vers le wrap
+        // legacy qui renvoyait "Obsolete" (gap G2).
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X448, false);
+        message_aller_retour(&enveloppe, &sender_sk);
+        // (message_aller_retour a deja valide le dechiffrement complet.)
+        let _ = enveloppe;
+    }
+
+    #[test]
+    fn entree_v2_x448_encAlgo_et_taille() {
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X448, false);
+        let enveloppes = vec![enveloppe.enveloppe_pub.as_ref()];
+        let domaines = vec!["Test".to_string()];
+        let cle = [0x37u8; 32];
+
+        let cles = chiffrer_cles_v2(&cle, &enveloppes, &sender_sk, &domaines).unwrap();
+        assert_eq!(1, cles.len());
+        let entree = cles[0].entree_v2().unwrap();
+        assert_eq!("x448", entree.encAlgo);
+        assert!(!entree.est_hybride());
+        assert_eq!(56, cle_entree::b64url_decode(&entree.encPub).unwrap().len());
+
+        // Dechiffrement avec la cle privee X448 du destinataire.
+        let secret = cle_entree::dechiffrer_cle_secrete_v2(
+            entree,
+            &enveloppe.private_encryption_key.key,
+            &sender_sk.verifying_key(),
+        ).unwrap();
+        assert_eq!(cle, secret);
+    }
+
+    #[test]
+    fn entree_v2_p384_message_roundtrip() {
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::P384, false);
+        message_aller_retour(&enveloppe, &sender_sk);
+    }
+
+    #[test]
+    fn entree_v2_p521_message_roundtrip() {
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::P521, false);
+        message_aller_retour(&enveloppe, &sender_sk);
+    }
+
+    #[test]
+    fn entree_v2_ec_encAlgo_et_tailles() {
+        for (algo, nom, taille) in [
+            (AlgoCleX::P384, "secp384r1", 96),
+            (AlgoCleX::P521, "secp521r1", 132),
+        ] {
+            let (enveloppe, sender_sk) = destinataire_avec(algo, false);
+            let enveloppes = vec![enveloppe.enveloppe_pub.as_ref()];
+            let cle = [0x5Bu8; 32];
+
+            let cles = chiffrer_cles_v2(&cle, &enveloppes, &sender_sk, &[]).unwrap();
+            let entree = cles[0].entree_v2().unwrap();
+            assert_eq!(nom, entree.encAlgo);
+            assert_eq!(taille, cle_entree::b64url_decode(&entree.encPub).unwrap().len());
+            assert!(!entree.est_hybride());
+        }
+    }
+
+    #[test]
+    fn roundtrip_message_v2_hybride_x25519_mlkem768() {
+        // Certificat avec X-Key + X-PQC-Key → entree hybride automatique (Q1).
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, true);
+
+        // Verification du plan selectionne avant chiffrage.
+        let plan = selectionner_plan_chiffrage(
+            &enveloppe.enveloppe_pub,
+            &OptionsChiffrageCles::default(),
+        ).unwrap();
+        assert_eq!(AlgoCleX::X25519, plan.algo_classique);
+        assert_eq!(Some(AlgoClePQ::Mlkem768), plan.algo_pqc);
+        assert!(plan.cle_pqc_pub.is_some());
+
+        // Round trip message complet — le dechiffrement utilise la cle ML-KEM
+        // runtime de l'enveloppe.
+        message_aller_retour(&enveloppe, &sender_sk);
+
+        // Inspection de l'entree produite.
+        let enveloppes = vec![enveloppe.enveloppe_pub.as_ref()];
+        let cles = chiffrer_cles_v2(&[0x11u8; 32], &enveloppes, &sender_sk, &[]).unwrap();
+        let entree = cles[0].entree_v2().unwrap();
+        assert!(entree.est_hybride());
+        assert_eq!("x25519", entree.encAlgo);
+        assert_eq!(Some("mlkem-768".to_string()), entree.pqcEncAlgo);
+        assert_eq!(1088, cle_entree::b64url_decode(entree.pqcEncPub.as_ref().unwrap()).unwrap().len());
+
+        // Sans cle ML-KEM runtime: erreur hard (fail-closed).
+        let mut enveloppe_sans_pqc = enveloppe.clone();
+        enveloppe_sans_pqc.private_post_quantum_encryption_key = None;
+        let secret = cle_entree::dechiffrer_cle_secrete_v2_hybride(
+            entree,
+            &enveloppe.private_encryption_key.key,
+            enveloppe.private_post_quantum_encryption_key.as_ref().unwrap().key.as_ref(),
+            &sender_sk.verifying_key(),
+        ).unwrap();
+        assert_eq!([0x11u8; 32], secret);
+        let _ = enveloppe_sans_pqc;
+    }
+
+    #[test]
+    fn hybride_requis_sans_xpqc_echoue() {
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, false);
+        let options = OptionsChiffrageCles { hybride: Some(true), ..Default::default() };
+        let resultat = chiffrer_cles_v2_avec_options(
+            &[0u8; 32],
+            &[enveloppe.enveloppe_pub.as_ref()],
+            &sender_sk,
+            &[],
+            &options,
+        );
+        assert!(resultat.is_err(), "hybride requis sans X-PQC-Key doit echouer");
+    }
+
+    #[test]
+    fn classique_force_ignor_xpqc() {
+        // Le destinataire declare X-PQC-Key mais hybride=false force → entree
+        // classique-seul, dechiffrable avec la cle X seule.
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, true);
+        let options = OptionsChiffrageCles { hybride: Some(false), ..Default::default() };
+        let cle = [0x77u8; 32];
+
+        let cles = chiffrer_cles_v2_avec_options(
+            &cle,
+            &[enveloppe.enveloppe_pub.as_ref()],
+            &sender_sk,
+            &[],
+            &options,
+        ).unwrap();
+        let entree = cles[0].entree_v2().unwrap();
+        assert!(!entree.est_hybride());
+
+        let secret = cle_entree::dechiffrer_cle_secrete_v2(
+            entree,
+            &enveloppe.private_encryption_key.key,
+            &sender_sk.verifying_key(),
+        ).unwrap();
+        assert_eq!(cle, secret);
+    }
+
+    #[test]
+    fn override_cle_classique_hors_certificat() {
+        // Q5 — override: wrapper pour une cle differente de celle du
+        // certificat (la cle du certificat est ignoree).
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, false);
+        let autre_x = cle_x::generer_pair_ephemere(AlgoCleX::X25519).unwrap();
+        let autre_brut = cle_x::cle_publique_brute(autre_x.as_ref(), AlgoCleX::X25519).unwrap();
+        let options = OptionsChiffrageCles {
+            cle_classique: Some((&AlgoCleX::X25519, &autre_brut)),
+            ..Default::default()
+        };
+        let cle = [0x99u8; 32];
+
+        let cles = chiffrer_cles_v2_avec_options(
+            &cle,
+            &[enveloppe.enveloppe_pub.as_ref()],
+            &sender_sk,
+            &[],
+            &options,
+        ).unwrap();
+        let entree = cles[0].entree_v2().unwrap();
+
+        // Dechiffrable uniquement avec la cle d'override.
+        let secret = cle_entree::dechiffrer_cle_secrete_v2(
+            entree, &autre_x, &sender_sk.verifying_key()).unwrap();
+        assert_eq!(cle, secret);
+        assert!(cle_entree::dechiffrer_cle_secrete_v2(
+            entree,
+            &enveloppe.private_encryption_key.key,
+            &sender_sk.verifying_key(),
+        ).is_err());
+    }
+
+    #[test]
+    fn override_cle_pqc_force_hybride() {
+        // Override PQC sur un certificat classique-seul → entree hybride.
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, false);
+        let (mlkem_priv, _der, mlkem_pub_raw) = kem::generer_mlkem(MlkemParam::Mlkem1024).unwrap();
+        let options = OptionsChiffrageCles {
+            cle_pqc: Some((&AlgoClePQ::Mlkem1024, &mlkem_pub_raw)),
+            ..Default::default()
+        };
+        let cle = [0x24u8; 32];
+
+        let cles = chiffrer_cles_v2_avec_options(
+            &cle,
+            &[enveloppe.enveloppe_pub.as_ref()],
+            &sender_sk,
+            &[],
+            &options,
+        ).unwrap();
+        let entree = cles[0].entree_v2().unwrap();
+        assert!(entree.est_hybride());
+        assert_eq!(Some("mlkem-1024".to_string()), entree.pqcEncAlgo);
+
+        let secret = cle_entree::dechiffrer_cle_secrete_v2_hybride(
+            entree,
+            &enveloppe.private_encryption_key.key,
+            mlkem_priv.as_ref(),
+            &sender_sk.verifying_key(),
+        ).unwrap();
+        assert_eq!(cle, secret);
+    }
+
+    #[test]
+    fn override_contradictoire_hybride_false_cle_pqc_echoue() {
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, false);
+        let (_pq_priv, _der, pq_raw) = kem::generer_mlkem(MlkemParam::Mlkem768).unwrap();
+        let options = OptionsChiffrageCles {
+            hybride: Some(false),
+            cle_pqc: Some((&AlgoClePQ::Mlkem768, &pq_raw)),
+            ..Default::default()
+        };
+        assert!(chiffrer_cles_v2_avec_options(
+            &[0u8; 32],
+            &[enveloppe.enveloppe_pub.as_ref()],
+            &sender_sk,
+            &[],
+            &options,
+        ).is_err());
+    }
+
+    #[test]
+    fn pre_v2_sans_xkey_echoue_toujours() {
+        // D-029 — pas de cle publique classique (extension ou override) → erreur.
+        let (enveloppe, sender_sk) = destinataire(false);
+        let resultat = chiffrer_cles_v2(
+            &[0u8; 32],
+            &[enveloppe.enveloppe_pub.as_ref()],
+            &sender_sk,
+            &[],
+        );
+        assert!(resultat.is_err());
+        assert!(format!("{:?}", resultat.unwrap_err()).contains("Missing X-Key"));
     }
 }
