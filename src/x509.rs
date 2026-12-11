@@ -819,13 +819,106 @@ impl EnveloppePrivee {
             Err(Error::String(format!("Mismatch IDMG CA ({}) et cert ({})", idmg_ca, idmg_cert)))?
         }
 
+        // Verifier que les cles de chiffrement runtime correspondent aux
+        // extensions declarees par le certificat (X-Key / X-PQC-Key) —
+        // fail-closed (durcissement ksym, gap G1).
+        self.verifier_correspondance_cles_chiffrement()?;
+
         Ok(())
+    }
+
+    /// Correspondance entre les extensions de cle du certificat
+    /// (X-Key OID 1.2.3.4.7, X-PQC-Key OID 1.2.3.4.8) et les cles privees
+    /// runtime de l'enveloppe — voir
+    /// [`verifier_correspondance_cles_chiffrement`]. Appelee au chargement
+    /// par [`EnveloppePrivee::verifier_correspondance`].
+    fn verifier_correspondance_cles_chiffrement(&self) -> Result<(), Error> {
+        let x_key_cert = self.enveloppe_pub.get_x_key()?;
+        let x_pqc_cert = self.enveloppe_pub.get_x_pqc_key()?;
+        verifier_correspondance_cles_chiffrement(
+            x_key_cert.as_ref(),
+            x_pqc_cert.as_ref(),
+            Some(&self.private_encryption_key),
+            self.private_post_quantum_encryption_key.as_ref(),
+        )
     }
 
     pub fn fingerprint(&self) -> Result<String, Error> {
         let pk = self.enveloppe_pub.certificat.public_key()?;
         Ok(calculer_fingerprint_pk(&pk)?)
     }
+}
+
+/// Correspondance entre les cles de chiffrement declarees par le certificat
+/// (X-Key OID 1.2.3.4.7, X-PQC-Key OID 1.2.3.4.8 — docs/pqc_design.md
+/// §7.1/§7.2) et les cles privees runtime. **Fail-closed**: un desaccord
+/// entre ce que le certificat declare et ce que l'instance detient scinderait
+/// silencieusement « la cle vers laquelle le trafic entrant chiffre » de « la
+/// cle sous laquelle les donnees locales sont wrappées ».
+///
+/// Enforcement optionnel — chaque moitie n'est verifiee que si le certificat
+/// declare l'extension correspondante:
+///
+/// - **X-Key**: `runtime_x` (toujours present dans `EnveloppePrivee`, D-014)
+///   doit porter le meme algorithme et la meme cle publique brute.
+/// - **X-PQC-Key**: `runtime_pq` doit etre present (sinon fatal — le
+///   certificat annoncerait une capacite PQC que l'instance ne peut pas
+///   utiliser: `MLKEMKEYFILE` doit etre deploie avec l'emission du
+///   certificat), avec le meme algorithme et la meme cle publique brute
+///   (extraite via SPKI DER — requiert la feature `kem`; sans elle seul
+///   l'algorithme est verifie).
+pub fn verifier_correspondance_cles_chiffrement(
+    x_key_cert: Option<&ClePubliqueX>,
+    x_pqc_cert: Option<&ClePubliquePQ>,
+    runtime_x: Option<&PrivateKeyEncryptionKey>,
+    runtime_pq: Option<&PrivateKeyPostQuantumEncryptionKey>,
+) -> Result<(), Error> {
+    // ── Moitie classique: extension X-Key ↔ private_encryption_key ──
+    if let Some(cert_x) = x_key_cert {
+        let runtime_x = runtime_x.ok_or_else(|| Error::Str(
+            "verifier_correspondance_cles_chiffrement: certificat declare l'extension X-Key mais aucune cle de chiffrement classique n'est configuree"))?;
+
+        if runtime_x.algo != cert_x.algo {
+            return Err(Error::String(format!(
+                "verifier_correspondance_cles_chiffrement: X-Key divergent — certificat declare {:?}, cle runtime {:?}",
+                cert_x.algo, runtime_x.algo)));
+        }
+
+        let pub_raw = runtime_x.key.raw_public_key().map_err(|e| Error::String(format!(
+            "verifier_correspondance_cles_chiffrement: extraction cle publique brute X runtime impossible: {:?}", e)))?;
+        if pub_raw != cert_x.bytes {
+            return Err(Error::Str(
+                "verifier_correspondance_cles_chiffrement: X-Key divergent — la cle publique du certificat et la cle privee runtime ne correspondent pas"));
+        }
+    }
+
+    // ── Moitie post-quantique: extension X-PQC-Key ↔ private_post_quantum_encryption_key ──
+    if let Some(cert_pq) = x_pqc_cert {
+        let runtime_pq = runtime_pq.ok_or_else(|| Error::Str(
+            "verifier_correspondance_cles_chiffrement: certificat declare l'extension X-PQC-Key mais aucune cle privee ML-KEM n'est configuree (MLKEMKEYFILE)"))?;
+
+        if runtime_pq.algo != cert_pq.algo {
+            return Err(Error::String(format!(
+                "verifier_correspondance_cles_chiffrement: X-PQC-Key divergent — certificat declare {}, cle runtime {}",
+                cert_pq.algo.nom(), runtime_pq.algo.nom())));
+        }
+
+        #[cfg(all(feature = "openssl", feature = "kem"))]
+        {
+            // Les cles ML-KEM ne supportent pas EVP raw public keys — extraction
+            // via SPKI DER (mmeme motif que kem::generer_mlkem).
+            let pub_der = runtime_pq.key.public_key_to_der().map_err(|e| Error::String(format!(
+                "verifier_correspondance_cles_chiffrement: public_key_to_der ML-KEM: {:?}", e)))?;
+            let pub_raw = cert_pq.algo.vers_param_kem().raw_depuis_spki_der(&pub_der).map_err(|e| Error::String(format!(
+                "verifier_correspondance_cles_chiffrement: SPKI -> cle publique ML-KEM brute: {:?}", e)))?;
+            if pub_raw != cert_pq.bytes {
+                return Err(Error::Str(
+                    "verifier_correspondance_cles_chiffrement: X-PQC-Key divergent — la cle publique du certificat et la cle privee runtime ne correspondent pas"));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 impl Debug for EnveloppePrivee {
@@ -1341,5 +1434,106 @@ CxR9J0e6AiB3ywVZfsWla4cqZuc+lSJgrXgzYf/DIafo1fFdE/3AlQ==
         assert!(!cert.est_ca().unwrap(), "cert without basicConstraints must not be treated as a CA");
         let extensions = cert.extensions().unwrap();
         assert!(!extensions.is_ca);
+    }
+
+    // ── Correspondance X-Key / X-PQC-Key ↔ cles runtime (fail-closed, G1) ──
+
+    fn cle_runtime_x(algo: AlgoCleX) -> PrivateKeyEncryptionKey {
+        let pair = match algo {
+            AlgoCleX::X25519 => PKey::generate_x25519().expect("generate_x25519"),
+            AlgoCleX::X448 => PKey::generate_x448().expect("generate_x448"),
+        };
+        let pem = pair.private_key_to_pem_pkcs8().expect("pem pkcs8");
+        PrivateKeyEncryptionKey::depuis_pem(&String::from_utf8_lossy(&pem)).expect("depuis_pem")
+    }
+
+    #[test]
+    fn correspondance_x_key_ok() {
+        let runtime = cle_runtime_x(AlgoCleX::X25519);
+        let cert_x = ClePubliqueX::new(AlgoCleX::X25519, runtime.key.raw_public_key().unwrap()).unwrap();
+        verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).expect("correspondance OK");
+    }
+
+    #[test]
+    fn correspondance_x_key_ok_x448() {
+        let runtime = cle_runtime_x(AlgoCleX::X448);
+        let cert_x = ClePubliqueX::new(AlgoCleX::X448, runtime.key.raw_public_key().unwrap()).unwrap();
+        verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).expect("correspondance OK");
+    }
+
+    #[test]
+    fn correspondance_x_key_mismatch_octets_echoue() {
+        let runtime = cle_runtime_x(AlgoCleX::X25519);
+        let autre = cle_runtime_x(AlgoCleX::X25519);
+        let cert_x = ClePubliqueX::new(AlgoCleX::X25519, autre.key.raw_public_key().unwrap()).unwrap();
+        assert!(verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).is_err());
+    }
+
+    #[test]
+    fn correspondance_x_key_mismatch_algo_echoue() {
+        let runtime = cle_runtime_x(AlgoCleX::X448);
+        let cert_x = ClePubliqueX::new(AlgoCleX::X25519, vec![0u8; 32]).unwrap();
+        assert!(verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).is_err());
+    }
+
+    #[test]
+    fn correspondance_x_key_cert_sans_extension_tolere() {
+        // Certificat pre-V2 sans extension X-Key: aucune verification, OK.
+        let runtime = cle_runtime_x(AlgoCleX::X25519);
+        verifier_correspondance_cles_chiffrement(None, None, Some(&runtime), None).expect("pas d'extension X-Key = pas de verification");
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    fn cle_runtime_pq(param: crate::kem::MlkemParam) -> PrivateKeyPostQuantumEncryptionKey {
+        let (priv_key, _pub_der, _pub_raw) = crate::kem::generer_mlkem(param).expect("generer mlkem");
+        let pem = priv_key.private_key_to_pem_pkcs8().expect("pem pkcs8 mlkem");
+        PrivateKeyPostQuantumEncryptionKey::depuis_pem(&String::from_utf8_lossy(&pem)).expect("depuis_pem mlkem")
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    #[test]
+    fn correspondance_x_pqc_ok() {
+        use crate::kem::generer_mlkem;
+        let (priv_key, _pub_der, pub_raw) = generer_mlkem(crate::kem::MlkemParam::Mlkem1024).expect("generer mlkem");
+        let runtime_pq = PrivateKeyPostQuantumEncryptionKey { algo: AlgoClePQ::Mlkem1024, key: priv_key };
+        let cert_pq = ClePubliquePQ::new(AlgoClePQ::Mlkem1024, pub_raw).unwrap();
+        verifier_correspondance_cles_chiffrement(None, Some(&cert_pq), None, Some(&runtime_pq)).expect("correspondance OK");
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    #[test]
+    fn correspondance_x_pqc_cle_runtime_absente_echoue() {
+        // Le certificat declare X-PQC-Key mais MLKEMKEYFILE n'est pas deploie:
+        // fatal — la capacite annoncee serait inutilisable.
+        let cert_pq = ClePubliquePQ::new(AlgoClePQ::Mlkem1024, vec![0u8; 1568]).unwrap();
+        assert!(verifier_correspondance_cles_chiffrement(None, Some(&cert_pq), None, None).is_err());
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    #[test]
+    fn correspondance_x_pqc_mismatch_echoue() {
+        use crate::kem::generer_mlkem;
+        let (priv_key, _der, _pub_raw) = generer_mlkem(crate::kem::MlkemParam::Mlkem1024).expect("generer mlkem");
+        let (_autre, _der2, pub_raw_autre) = generer_mlkem(crate::kem::MlkemParam::Mlkem1024).expect("generer mlkem 2");
+        let runtime_pq = PrivateKeyPostQuantumEncryptionKey { algo: AlgoClePQ::Mlkem1024, key: priv_key };
+        let cert_pq = ClePubliquePQ::new(AlgoClePQ::Mlkem1024, pub_raw_autre).unwrap();
+        assert!(verifier_correspondance_cles_chiffrement(None, Some(&cert_pq), None, Some(&runtime_pq)).is_err());
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    #[test]
+    fn correspondance_x_pqc_mismatch_algo_echoue() {
+        let runtime_pq = cle_runtime_pq(crate::kem::MlkemParam::Mlkem512);
+        let cert_pq = ClePubliquePQ::new(AlgoClePQ::Mlkem1024, vec![0u8; 1568]).unwrap();
+        assert!(verifier_correspondance_cles_chiffrement(None, Some(&cert_pq), None, Some(&runtime_pq)).is_err());
+    }
+
+    #[cfg(all(feature = "openssl", feature = "kem"))]
+    #[test]
+    fn correspondance_x_pqc_cert_sans_extension_tolere() {
+        // Cle ML-KEM runtime sans extension X-PQC au certificat: capacite
+        // non utilisee — pas de verification (le certificat fait foi).
+        let runtime_pq = cle_runtime_pq(crate::kem::MlkemParam::Mlkem1024);
+        verifier_correspondance_cles_chiffrement(None, None, None, Some(&runtime_pq)).expect("pas d'extension X-PQC = pas de verification");
     }
 }
