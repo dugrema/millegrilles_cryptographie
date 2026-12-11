@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use tracing::debug;
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, GzEncoder};
 use flate2::read::{DeflateDecoder, GzDecoder};
@@ -359,6 +360,16 @@ pub fn chiffrer_cles_v2_avec_options(
             _ => return Err(Error::Str(
                 "chiffrer_cles_v2: plan incoherent — moitie PQC incomplete")),
         };
+        debug!(
+            "chiffrer_cles_v2: destinataire {} — chiffrement {}: {}",
+            fingerprint,
+            if entree.est_hybride() { "hybride" } else { "classique" },
+            match (&plan.algo_pqc, entree.pqcEncAlgo.as_deref()) {
+                (Some(algo_pq), Some(pq_nom)) =>
+                    format!("{} + {}", plan.algo_classique.nom(), pq_nom),
+                _ => plan.algo_classique.nom().to_string(),
+            },
+        );
         resultats.push(FingerprintCleChiffree { fingerprint, wrap: CleChiffreeWrap::V2(entree) });
     }
     Ok(resultats)
