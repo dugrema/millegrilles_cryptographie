@@ -365,7 +365,7 @@ pub fn chiffrer_cles_v2_avec_options(
             fingerprint,
             if entree.est_hybride() { "hybride" } else { "classique" },
             match (&plan.algo_pqc, entree.pqcEncAlgo.as_deref()) {
-                (Some(algo_pq), Some(pq_nom)) =>
+                (Some(_), Some(pq_nom)) =>
                     format!("{} + {}", plan.algo_classique.nom(), pq_nom),
                 _ => plan.algo_classique.nom().to_string(),
             },
