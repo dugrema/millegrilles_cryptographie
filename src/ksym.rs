@@ -236,19 +236,10 @@ use chacha20poly1305::{aead::Aead, XChaCha20Poly1305};
 use chacha20poly1305::aead::Nonce;
 use chacha20poly1305::KeyInit;
 use openssl::derive::Deriver;
-use openssl::pkey::Id;
-
-/// Taille du secret partagé ECDH selon la courbe (32 X25519, 56 X448).
-fn longueur_secret_partage(id: Id) -> Result<usize, Error> {
-    match id {
-        Id::X25519 => Ok(32),
-        Id::X448 => Ok(56),
-        _ => Err(Error::Str("ksym: la cle doit etre X25519 ou X448")),
-    }
-}
 
 /// Asymmetric encryption of arbitrary-length data for a recipient **X key**
-/// (X25519 or X448 — dispatch on the key algorithm, never hard-coded).
+/// (X25519, X448, P-384 or P-521 — dispatch on the key algorithm via
+/// [`crate::cle_x`], never hard-coded).
 ///
 /// Ephemeral keypair on the recipient curve → ECDH → KDF
 /// `blake2s-256(shared_secret || eph_pub)` → XChaCha20Poly1305. Nonce is
@@ -264,15 +255,12 @@ pub fn chiffrer_asymmetrique_x_large(
     plaintext: &[u8],
     cle_publique: &PKey<Public>,
 ) -> Result<Vec<u8>, Error> {
-    let id = cle_publique.id();
-    let shared_len = longueur_secret_partage(id)?;
+    let algo = crate::cle_x::algo_depuis_cle(cle_publique.as_ref())?;
+    let shared_len = algo.ecdh_secret_len();
 
     // Ephemeral keypair on the recipient curve.
-    let eph_key = match id {
-        Id::X25519 => PKey::generate_x25519()?,
-        _ => PKey::generate_x448()?,
-    };
-    let eph_pub_raw = eph_key.raw_public_key()?;
+    let eph_key = crate::cle_x::generer_pair_ephemere(algo)?;
+    let eph_pub_raw = crate::cle_x::cle_publique_brute(eph_key.as_ref(), algo)?;
 
     // ECDH: derive shared secret
     let mut deriver = Deriver::new(&eph_key)?;
@@ -308,14 +296,14 @@ pub fn chiffrer_asymmetrique_x_large(
 /// Asymmetric decryption of data produced by [`chiffrer_asymmetrique_x_large`].
 ///
 /// Input format: `[ephemeral_pub][nonce: 24][ciphertext+tag: var]`
-/// The recipient private key selects the curve (X25519 or X448).
+/// The recipient private key selects the curve (X25519, X448, P-384, P-521).
 pub fn dechiffrer_asymmetrique_x_large(
     cle_chiffree: &[u8],
     cle_privee: &PKey<Private>,
 ) -> Result<Vec<u8>, Error> {
-    let id = cle_privee.id();
-    let shared_len = longueur_secret_partage(id)?;
-    let eph_len = if id == Id::X25519 { 32 } else { 56 };
+    let algo = crate::cle_x::algo_depuis_cle(cle_privee.as_ref())?;
+    let shared_len = algo.ecdh_secret_len();
+    let eph_len = algo.pub_len();
 
     if cle_chiffree.len() < eph_len + 24 + 16 { // min: eph_pub+24+16(tag)
         return Err(Error::Str("dechiffrer_asymmetrique_x_large: données trop courtes"));
@@ -326,7 +314,7 @@ pub fn dechiffrer_asymmetrique_x_large(
     let nonce_bytes = &cle_chiffree[eph_len..eph_len + 24];
     let ciphertext = &cle_chiffree[eph_len + 24..];
 
-    let eph_key = PKey::public_key_from_raw_bytes(eph_pub_raw, id)?;
+    let eph_key = crate::cle_x::pkey_publique_depuis_brut(algo, eph_pub_raw)?;
 
     // ECDH: derive shared secret
     let mut deriver = Deriver::new(cle_privee)?;
@@ -357,6 +345,7 @@ pub fn dechiffrer_asymmetrique_x_large(
 #[cfg(all(test, feature = "kem"))]
 mod tests {
     use super::*;
+    use openssl::pkey::Id;
 
     #[test]
     fn generer_clé_hybride_succès() {
@@ -457,6 +446,40 @@ mod tests {
         let blob = chiffrer_asymmetrique_x_large(&plaintext, &pub_key).expect("chiffrer");
         // [eph_pub: 56][nonce: 24][ct+tag: var]
         assert_eq!(blob.len(), 56 + 24 + plaintext.len() + 16);
+
+        let restored = dechiffrer_asymmetrique_x_large(&blob, &pair).expect("dechiffrer");
+        assert_eq!(restored, plaintext);
+    }
+
+    #[test]
+    fn x_large_roundtrip_p384() {
+        let pair = crate::cle_x::generer_pair_ephemere(crate::cle_x::AlgoCleX::P384).expect("generate P-384");
+        let pub_key = {
+            let raw = crate::cle_x::cle_publique_brute(pair.as_ref(), crate::cle_x::AlgoCleX::P384).expect("raw");
+            crate::cle_x::pkey_publique_depuis_brut(crate::cle_x::AlgoCleX::P384, &raw).expect("public")
+        };
+        let plaintext = vec![0xEFu8; 1_024];
+
+        let blob = chiffrer_asymmetrique_x_large(&plaintext, &pub_key).expect("chiffrer");
+        // [eph_pub: 96][nonce: 24][ct+tag: var]
+        assert_eq!(blob.len(), 96 + 24 + plaintext.len() + 16);
+
+        let restored = dechiffrer_asymmetrique_x_large(&blob, &pair).expect("dechiffrer");
+        assert_eq!(restored, plaintext);
+    }
+
+    #[test]
+    fn x_large_roundtrip_p521() {
+        let pair = crate::cle_x::generer_pair_ephemere(crate::cle_x::AlgoCleX::P521).expect("generate P-521");
+        let pub_key = {
+            let raw = crate::cle_x::cle_publique_brute(pair.as_ref(), crate::cle_x::AlgoCleX::P521).expect("raw");
+            crate::cle_x::pkey_publique_depuis_brut(crate::cle_x::AlgoCleX::P521, &raw).expect("public")
+        };
+        let plaintext = vec![0x12u8; 256];
+
+        let blob = chiffrer_asymmetrique_x_large(&plaintext, &pub_key).expect("chiffrer");
+        // [eph_pub: 132][nonce: 24][ct+tag: var]
+        assert_eq!(blob.len(), 132 + 24 + plaintext.len() + 16);
 
         let restored = dechiffrer_asymmetrique_x_large(&blob, &pair).expect("dechiffrer");
         assert_eq!(restored, plaintext);

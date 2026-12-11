@@ -11,6 +11,11 @@ pub mod messages_structs;
 pub mod securite;
 
 // Std features
+/// Algorithmes KEM classiques (AlgoCleX) + codecs OpenSSL — couche partagee
+/// entre les extensions X-Key du certificat (x509) et les entrees de cle V2
+/// (cle_entree).
+#[cfg(all(feature = "openssl", feature = "alloc"))]
+pub mod cle_x;
 #[cfg(feature = "x509")]
 pub mod x509;
 #[cfg(feature = "x509")]

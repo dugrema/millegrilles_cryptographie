@@ -18,9 +18,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as b64url_engine, Engine a
 use chacha20poly1305::{aead::{Aead, KeyInit, Nonce}, ChaCha20Poly1305};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use openssl::derive::Deriver;
-use openssl::pkey::{Id, PKey, PKeyRef, Private, Public};
+use openssl::pkey::{PKey, PKeyRef, Private, Public};
 use serde::{Deserialize, Serialize};
 
+use crate::cle_x::{self, AlgoCleX};
 use crate::error::Error;
 use crate::hachages::{HachageCode, hacher_bytes_into};
 use crate::kem;
@@ -66,9 +67,11 @@ pub struct CleEntreeV2 {
     /// Base64url ChaCha20-Poly1305 ciphertext + tag.
     pub ct: String,
     pub domaines: Vec<String>,
-    /// Classical KEM algorithm: `"x25519"` or `"x448"` (§4.2, D-005).
+    /// Classical KEM algorithm: `"x25519"`, `"x448"`, `"secp384r1"` or
+    /// `"secp521r1"` (§4.2, D-005 — noms [`AlgoCleX::nom`]).
     pub encAlgo: String,
-    /// Base64url classical ephemeral public key (32B X25519, 56B X448).
+    /// Base64url classical ephemeral public key (32B X25519, 56B X448,
+    /// 96B P-384, 132B P-521 — X||Y pour les courbes EC, voir [`cle_x`]).
     pub encPub: String,
     /// Base64url 64-byte Ed25519 signature (also the key identifier).
     pub keyId: String,
@@ -187,42 +190,27 @@ fn kdf_hybride(
 }
 
 // ---------------------------------------------------------------------------
-// ECDH helpers (X25519 / X448, independent keys — no Ed->X conversion)
+// ECDH helpers (X25519 / X448 / P-384 / P-521, independent keys — no Ed->X
+// conversion). La discrimination par algorithme passe par [`AlgoCleX`] (module
+// cle_x) : les cles EC partagent `Id::EC` cote OpenSSL, la courbe est dans le
+// groupe, et `EVP_PKEY_size` n'est pas la longueur du secret ECDH pour EC.
 // ---------------------------------------------------------------------------
 
-fn algo_ephemere_vers_id(algo: &str) -> Result<Id, Error> {
-    match algo {
-        "x25519" => Ok(Id::X25519),
-        "x448" => Ok(Id::X448),
-        _ => Err(Error::Str("cle_entree: algorithme ephemere inconnu")),
-    }
-}
-
-fn id_vers_algo_ephemere(id: Id) -> Result<&'static str, Error> {
-    match id {
-        Id::X25519 => Ok("x25519"),
-        Id::X448 => Ok("x448"),
-        _ => Err(Error::Str("cle_entree: cle publique classical non supportee")),
-    }
-}
-
-fn generer_pair_ephemere(id: Id) -> Result<PKey<Private>, Error> {
-    let cle = match id {
-        Id::X25519 => PKey::generate_x25519(),
-        Id::X448 => PKey::generate_x448(),
-        _ => Err(openssl::error::ErrorStack::get()),
-    }
-    .map_err(Error::Openssl)?;
-    Ok(cle)
+fn algo_ephemere_vers_algo(nom: &str) -> Result<AlgoCleX, Error> {
+    AlgoCleX::depuis_nom(nom).ok_or(Error::Str("cle_entree: algorithme ephemere inconnu"))
 }
 
 /// Raw ECDH shared secret (not hashed — the KDF hashes the concatenation, §14.3).
-fn ecdh_partage(cle_privee: &PKeyRef<Private>, peer_publique: &PKey<Public>) -> Result<Vec<u8>, Error> {
+/// La longueur du secret est portee par [`AlgoCleX::ecdh_secret_len`].
+fn ecdh_partage(
+    cle_privee: &PKeyRef<Private>,
+    peer_publique: &PKey<Public>,
+    algo: AlgoCleX,
+) -> Result<Vec<u8>, Error> {
     let mut deriver = Deriver::new(cle_privee).map_err(Error::Openssl)?;
     deriver.set_peer(peer_publique).map_err(Error::Openssl)?;
-    let mut secret = vec![0u8; peer_publique.size()];
+    let mut secret = vec![0u8; algo.ecdh_secret_len()];
     deriver.derive(&mut secret).map_err(Error::Openssl)?;
-    secret.truncate(peer_publique.size());
     Ok(secret)
 }
 
@@ -230,24 +218,25 @@ fn ecdh_partage(cle_privee: &PKeyRef<Private>, peer_publique: &PKey<Public>) -> 
 // Encryption (§9.1 classical, §9.2 hybrid)
 // ---------------------------------------------------------------------------
 
-/// Encrypt a 32-byte secret to a recipient's classical (X25519/X448) public key.
+/// Encrypt a 32-byte secret to a recipient's classical public key (X25519,
+/// X448, P-384 or P-521).
 ///
 /// `recipient_x_pub` is the key extracted from certificate extension OID
-/// 1.2.3.4.7 (§7.2). The returned entry is classical-only (no `pqcPub`).
+/// 1.2.3.4.7 (§7.2). The returned entry is classical-only (no `pqcEncPub`).
 pub fn chiffrer_cle_secrete_v2(
     cle_secrete: &[u8; TAILLE_CLE_SECRETE],
     recipient_x_pub: &PKey<Public>,
     sender_ed_priv: &SigningKey,
     domaines: &[String],
 ) -> Result<CleEntreeV2, Error> {
-    let eph_algo = id_vers_algo_ephemere(recipient_x_pub.id())?;
+    let eph_algo = cle_x::algo_depuis_cle(recipient_x_pub.as_ref())?;
 
     // 2. Ephemeral keypair (same curve as the recipient classical key).
-    let eph = generer_pair_ephemere(recipient_x_pub.id())?;
-    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
+    let eph = cle_x::generer_pair_ephemere(eph_algo)?;
+    let eph_pub_raw = cle_x::cle_publique_brute(eph.as_ref(), eph_algo)?;
 
     // 3. ECDH shared secret.
-    let shared = ecdh_partage(eph.as_ref(), recipient_x_pub)?;
+    let shared = ecdh_partage(eph.as_ref(), recipient_x_pub, eph_algo)?;
 
     // 4. Sign the payload -> keyId.
     let keyid = calculer_keyid(sender_ed_priv, domaines, &eph_pub_raw)?;
@@ -267,7 +256,7 @@ pub fn chiffrer_cle_secrete_v2(
         version: CLE_ENTREE_VERSION,
         domaines: domaines.to_vec(),
         encPub: b64url_encode(&eph_pub_raw),
-        encAlgo: eph_algo.to_string(),
+        encAlgo: eph_algo.nom().to_string(),
         nonce: b64url_encode(&nonce_bytes),
         ct: b64url_encode(&ct),
         pqcEncPub: None,
@@ -276,7 +265,8 @@ pub fn chiffrer_cle_secrete_v2(
 }
 
 /// Encrypt a 32-byte secret to a recipient with both a classical public key
-/// (OID 1.2.3.4.7) and an ML-KEM public key (OID 1.2.3.4.8, raw bytes).
+/// (OID 1.2.3.4.7 — X25519, X448, P-384 or P-521) and an ML-KEM public key
+/// (OID 1.2.3.4.8, raw bytes).
 ///
 /// Produces a hybrid entry: the key is protected by the hybrid KDF over both
 /// shared secrets (defense-in-depth, §5/§14.3).
@@ -288,18 +278,18 @@ pub fn chiffrer_cle_secrete_v2_hybride(
     sender_ed_priv: &SigningKey,
     domaines: &[String],
 ) -> Result<CleEntreeV2, Error> {
-    let eph_algo = id_vers_algo_ephemere(recipient_x_pub.id())?;
+    let eph_algo = cle_x::algo_depuis_cle(recipient_x_pub.as_ref())?;
     let param = kem::MlkemParam::from_algo(pqc_algo)?;
 
     // 2. Ephemeral classical keypair.
-    let eph = generer_pair_ephemere(recipient_x_pub.id())?;
-    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
+    let eph = cle_x::generer_pair_ephemere(eph_algo)?;
+    let eph_pub_raw = cle_x::cle_publique_brute(eph.as_ref(), eph_algo)?;
 
     // 3. ML-KEM encapsulation.
     let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, recipient_pq_pub_raw)?;
 
     // 4. Classical ECDH.
-    let shared_x = ecdh_partage(eph.as_ref(), recipient_x_pub)?;
+    let shared_x = ecdh_partage(eph.as_ref(), recipient_x_pub, eph_algo)?;
 
     // 5. Sign the payload -> keyId (covers ephPub only, not pqcPub — §14.4).
     let keyid = calculer_keyid(sender_ed_priv, domaines, &eph_pub_raw)?;
@@ -319,7 +309,7 @@ pub fn chiffrer_cle_secrete_v2_hybride(
         version: CLE_ENTREE_VERSION,
         domaines: domaines.to_vec(),
         encPub: b64url_encode(&eph_pub_raw),
-        encAlgo: eph_algo.to_string(),
+        encAlgo: eph_algo.nom().to_string(),
         nonce: b64url_encode(&nonce_bytes),
         ct: b64url_encode(&ct),
         pqcEncPub: Some(b64url_encode(&enc_pqc)),
@@ -337,7 +327,7 @@ pub fn chiffrer_cle_secrete_v2_hybride(
 fn valider_et_dechiffrer_champs(
     entry: &CleEntreeV2,
     cle_ed25519_duv: &VerifyingKey,
-) -> Result<(Vec<u8>, Id, Vec<u8>, Vec<u8>), Error> {
+) -> Result<(Vec<u8>, AlgoCleX, Vec<u8>, Vec<u8>), Error> {
     if entry.version != CLE_ENTREE_VERSION {
         return Err(Error::Str("cle_entree: version d'entree de cle inattendue"));
     }
@@ -346,7 +336,7 @@ fn valider_et_dechiffrer_champs(
     let eph_pub_raw = b64url_decode(&entry.encPub)?;
     verifier_keyid(cle_ed25519_duv, &entry.keyId, &entry.domaines, &eph_pub_raw)?;
 
-    let eph_algo = algo_ephemere_vers_id(&entry.encAlgo)?;
+    let eph_algo = algo_ephemere_vers_algo(&entry.encAlgo)?;
     let nonce = b64url_decode(&entry.nonce)?;
     let ct = b64url_decode(&entry.ct)?;
     if nonce.len() != TAILLE_NONCE {
@@ -355,7 +345,22 @@ fn valider_et_dechiffrer_champs(
     Ok((eph_pub_raw, eph_algo, nonce, ct))
 }
 
-/// Decrypt a classical-only V2 entry with the recipient's X25519/X448 private key.
+/// Verifie que la cle privee du destinataire porte bien l'algorithme attendu
+/// (`eph_algo` de l'entree) — fail-closed.
+fn verifier_correspondance_cle_privee(
+    recipient_x_priv: &PKey<Private>,
+    eph_algo: AlgoCleX,
+) -> Result<(), Error> {
+    let algo_priv = cle_x::algo_depuis_cle(recipient_x_priv.as_ref())
+        .map_err(|_| Error::Str("cle_entree: cle privee du destinataire non supportee"))?;
+    if algo_priv != eph_algo {
+        return Err(Error::Str("cle_entree: ephAlgo ne correspond pas a la cle privee"));
+    }
+    Ok(())
+}
+
+/// Decrypt a classical-only V2 entry with the recipient's classical private
+/// key (X25519, X448, P-384 or P-521).
 pub fn dechiffrer_cle_secrete_v2(
     entry: &CleEntreeV2,
     recipient_x_priv: &PKey<Private>,
@@ -376,13 +381,10 @@ fn dechiffrer_classique_interne(
 ) -> Result<[u8; TAILLE_CLE_SECRETE], Error> {
     let (eph_pub_raw, eph_algo, nonce, ct) = valider_et_dechiffrer_champs(entry, cle_ed25519_duv)?;
 
-    if recipient_x_priv.id() != eph_algo {
-        return Err(Error::Str("cle_entree: ephAlgo ne correspond pas a la cle privee"));
-    }
+    verifier_correspondance_cle_privee(recipient_x_priv, eph_algo)?;
 
-    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, eph_algo)
-        .map_err(Error::Openssl)?;
-    let shared = ecdh_partage(recipient_x_priv.as_ref(), &eph_pub)?;
+    let eph_pub = cle_x::pkey_publique_depuis_brut(eph_algo, &eph_pub_raw)?;
+    let shared = ecdh_partage(recipient_x_priv.as_ref(), &eph_pub, eph_algo)?;
     let chacha_key = kdf_classique(&shared, &eph_pub_raw);
 
     let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
@@ -413,9 +415,7 @@ pub fn dechiffrer_cle_secrete_v2_hybride(
 
     let (eph_pub_raw, eph_algo, nonce, ct) = valider_et_dechiffrer_champs(entry, cle_ed25519_duv)?;
 
-    if recipient_x_priv.id() != eph_algo {
-        return Err(Error::Str("cle_entree: ephAlgo ne correspond pas a la cle privee"));
-    }
+    verifier_correspondance_cle_privee(recipient_x_priv, eph_algo)?;
 
     let enc_pqc = b64url_decode(entry.pqcEncPub.as_deref().unwrap_or(""))?;
     // Validate the declared algorithm; decapsuler_pkey enforces the key type.
@@ -425,9 +425,8 @@ pub fn dechiffrer_cle_secrete_v2_hybride(
     // fixed by the design; order of computation here is irrelevant).
     let shared_mlkem = kem::decapsuler_pkey(cle_pq_privee, &enc_pqc)?;
 
-    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, eph_algo)
-        .map_err(Error::Openssl)?;
-    let shared_x = ecdh_partage(recipient_x_priv.as_ref(), &eph_pub)?;
+    let eph_pub = cle_x::pkey_publique_depuis_brut(eph_algo, &eph_pub_raw)?;
+    let shared_x = ecdh_partage(recipient_x_priv.as_ref(), &eph_pub, eph_algo)?;
 
     let chacha_key = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
 
@@ -525,15 +524,16 @@ pub fn chiffrer_cle_secrete_backup(
     backup_pq_pub_raw: &[u8],
     pqc_algo: &str,
 ) -> Result<EntreeBackupV1, Error> {
-    if backup_x_pub.id() != Id::X448 {
+    let algo = cle_x::algo_depuis_cle(backup_x_pub.as_ref())?;
+    if algo != AlgoCleX::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
     let param = kem::MlkemParam::from_algo(pqc_algo)?;
 
     // X448 ephemeral keypair + ECDH.
-    let eph = PKey::generate_x448().map_err(Error::Openssl)?;
-    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
-    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub)?;
+    let eph = cle_x::generer_pair_ephemere(algo)?;
+    let eph_pub_raw = cle_x::cle_publique_brute(eph.as_ref(), algo)?;
+    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub, algo)?;
 
     // ML-KEM encapsulation.
     let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
@@ -554,7 +554,7 @@ pub fn chiffrer_cle_secrete_backup(
         // Stamp the algorithm from the backup key itself (§11.4 gate above),
         // never a hard-coded literal — swift migration to a new classical
         // algorithm only touches the gate.
-        encAlgo: id_vers_algo_ephemere(backup_x_pub.id())?.to_string(),
+        encAlgo: algo.nom().to_string(),
         pqcEncPub: b64url_encode(&enc_pqc),
         pqcEncAlgo: param.algo().to_string(),
         nonce: b64url_encode(&nonce_bytes),
@@ -569,7 +569,8 @@ pub fn dechiffrer_cle_secrete_backup(
     backup_x_priv: &PKey<Private>,
     backup_pq_priv: &PKeyRef<Private>,
 ) -> Result<[u8; TAILLE_CLE_SECRETE], Error> {
-    if backup_x_priv.id() != Id::X448 {
+    let algo = cle_x::algo_depuis_cle(backup_x_priv.as_ref())?;
+    if algo != AlgoCleX::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
     let _param = kem::MlkemParam::from_algo(&entree.pqcEncAlgo)?;
@@ -584,9 +585,8 @@ pub fn dechiffrer_cle_secrete_backup(
 
     // ML-KEM decapsulation + X448 ECDH.
     let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
-    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, Id::X448)
-        .map_err(Error::Openssl)?;
-    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub)?;
+    let eph_pub = cle_x::pkey_publique_depuis_brut(algo, &eph_pub_raw)?;
+    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub, algo)?;
 
     // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
     let data_key = kdf_backup(&shared_x, &shared_mlkem);
@@ -655,15 +655,16 @@ pub fn chiffrer_payload_backup(
     backup_pq_pub_raw: &[u8],
     pqc_algo: &str,
 ) -> Result<PayloadBackupChiffre, Error> {
-    if backup_x_pub.id() != Id::X448 {
+    let algo = cle_x::algo_depuis_cle(backup_x_pub.as_ref())?;
+    if algo != AlgoCleX::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
     let param = kem::MlkemParam::from_algo(pqc_algo)?;
 
     // X448 ephemeral keypair + ECDH.
-    let eph = PKey::generate_x448().map_err(Error::Openssl)?;
-    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
-    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub)?;
+    let eph = cle_x::generer_pair_ephemere(algo)?;
+    let eph_pub_raw = cle_x::cle_publique_brute(eph.as_ref(), algo)?;
+    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub, algo)?;
 
     // ML-KEM encapsulation.
     let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
@@ -707,7 +708,8 @@ pub fn dechiffrer_payload_backup(
     backup_x_priv: &PKey<Private>,
     backup_pq_priv: &PKeyRef<Private>,
 ) -> Result<Vec<u8>, Error> {
-    if backup_x_priv.id() != Id::X448 {
+    let algo = cle_x::algo_depuis_cle(backup_x_priv.as_ref())?;
+    if algo != AlgoCleX::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
     if blob.len() < X448_PUB_LEN + TAILLE_NONCE + POLY1305_TAG_LEN {
@@ -723,9 +725,8 @@ pub fn dechiffrer_payload_backup(
     let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, enc_pqc)?;
 
     // X448 ECDH (backup X448 private key) against the published ephemeral key.
-    let eph_pub = PKey::public_key_from_raw_bytes(eph_pub_raw, Id::X448)
-        .map_err(Error::Openssl)?;
-    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub)?;
+    let eph_pub = cle_x::pkey_publique_depuis_brut(algo, eph_pub_raw)?;
+    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub, algo)?;
 
     // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
     let data_key = kdf_backup(&shared_x, &shared_mlkem);
@@ -772,15 +773,16 @@ pub fn derivar_secret_backup_domaine(
     backup_pq_pub_raw: &[u8],
     pqc_algo: &str,
 ) -> Result<DerivationSecretBackup, Error> {
-    if backup_x_pub.id() != Id::X448 {
+    let algo = cle_x::algo_depuis_cle(backup_x_pub.as_ref())?;
+    if algo != AlgoCleX::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
     let param = kem::MlkemParam::from_algo(pqc_algo)?;
 
     // X448 ephemeral keypair + ECDH against the backup public key.
-    let eph = PKey::generate_x448().map_err(Error::Openssl)?;
-    let eph_pub_raw = eph.raw_public_key().map_err(Error::Openssl)?;
-    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub)?;
+    let eph = cle_x::generer_pair_ephemere(algo)?;
+    let eph_pub_raw = cle_x::cle_publique_brute(eph.as_ref(), algo)?;
+    let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub, algo)?;
 
     // ML-KEM encapsulation against the backup public key.
     let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
@@ -809,7 +811,8 @@ pub fn deduire_secret_backup_domaine(
     enc_pub_b64: &str,
     pqc_enc_b64: &str,
 ) -> Result<[u8; TAILLE_CLE_SECRETE], Error> {
-    if backup_x_priv.id() != Id::X448 {
+    let algo = cle_x::algo_depuis_cle(backup_x_priv.as_ref())?;
+    if algo != AlgoCleX::X448 {
         return Err(Error::Str("cle_entree: cle classique de backup doit etre X448 (§11.4)"));
     }
 
@@ -820,9 +823,8 @@ pub fn deduire_secret_backup_domaine(
     let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
 
     // X448 ECDH against the published ephemeral public key.
-    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, Id::X448)
-        .map_err(Error::Openssl)?;
-    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub)?;
+    let eph_pub = cle_x::pkey_publique_depuis_brut(algo, &eph_pub_raw)?;
+    let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub, algo)?;
 
     Ok(kdf_backup(&shared_x, &shared_mlkem))
 }
@@ -833,9 +835,9 @@ mod tests {
     use ed25519_dalek::SigningKey as EdSigningKey;
 
     fn cle_publique(privee: &PKey<Private>) -> PKey<Public> {
-        let id = privee.id();
-        let raw = privee.raw_public_key().unwrap();
-        PKey::public_key_from_raw_bytes(&raw, id).unwrap()
+        let algo = cle_x::algo_depuis_cle(privee.as_ref()).unwrap();
+        let raw = cle_x::cle_publique_brute(privee.as_ref(), algo).unwrap();
+        cle_x::pkey_publique_depuis_brut(algo, &raw).unwrap()
     }
 
     fn sender_keys() -> (EdSigningKey, VerifyingKey) {
@@ -881,6 +883,102 @@ mod tests {
         assert_eq!(entry.encAlgo, "x448");
 
         let decrypted = dechiffrer_cle_secrete_v2(&entry, &recipient_prive, &vk).unwrap();
+        assert_eq!(cle, decrypted);
+    }
+
+    #[test]
+    fn roundtrip_classique_p384() {
+        let (sk, vk) = sender_keys();
+        let recipient_prive = cle_x::generer_pair_ephemere(AlgoCleX::P384).unwrap();
+        let recipient = cle_publique(&recipient_prive);
+
+        let cle = [0x5Bu8; TAILLE_CLE_SECRETE];
+        let entry = chiffrer_cle_secrete_v2(&cle, &recipient, &sk, &domaines()).unwrap();
+        assert_eq!(entry.encAlgo, "secp384r1");
+        assert_eq!(b64url_decode(&entry.encPub).unwrap().len(), 96); // X||Y
+
+        let decrypted = dechiffrer_cle_secrete_v2(&entry, &recipient_prive, &vk).unwrap();
+        assert_eq!(cle, decrypted);
+    }
+
+    #[test]
+    fn roundtrip_classique_p521() {
+        let (sk, vk) = sender_keys();
+        let recipient_prive = cle_x::generer_pair_ephemere(AlgoCleX::P521).unwrap();
+        let recipient = cle_publique(&recipient_prive);
+
+        let cle = [0x6Du8; TAILLE_CLE_SECRETE];
+        let entry = chiffrer_cle_secrete_v2(&cle, &recipient, &sk, &domaines()).unwrap();
+        assert_eq!(entry.encAlgo, "secp521r1");
+        assert_eq!(b64url_decode(&entry.encPub).unwrap().len(), 132); // X||Y
+
+        let decrypted = dechiffrer_cle_secrete_v2(&entry, &recipient_prive, &vk).unwrap();
+        assert_eq!(cle, decrypted);
+    }
+
+    #[test]
+    fn roundtrip_hybride_p384_mlkem768() {
+        let (sk, vk) = sender_keys();
+        let recipient_x_prive = cle_x::generer_pair_ephemere(AlgoCleX::P384).unwrap();
+        let recipient_x = cle_publique(&recipient_x_prive);
+        let (recipient_pq_priv, _pub_der, pub_raw) =
+            kem::generer_mlkem(kem::MlkemParam::Mlkem768).unwrap();
+
+        let cle = [0x7Eu8; TAILLE_CLE_SECRETE];
+        let entry = chiffrer_cle_secrete_v2_hybride(
+            &cle,
+            &recipient_x,
+            &pub_raw,
+            "mlkem-768",
+            &sk,
+            &domaines(),
+        )
+        .unwrap();
+
+        assert_eq!(entry.encAlgo, "secp384r1");
+        assert_eq!(entry.pqcEncAlgo.as_deref(), Some("mlkem-768"));
+
+        let decrypted =
+            dechiffrer_cle_secrete_v2_hybride(
+                &entry,
+                &recipient_x_prive,
+                recipient_pq_priv.as_ref(),
+                &vk,
+            )
+                .unwrap();
+        assert_eq!(cle, decrypted);
+    }
+
+    #[test]
+    fn roundtrip_hybride_p521_mlkem1024() {
+        let (sk, vk) = sender_keys();
+        let recipient_x_prive = cle_x::generer_pair_ephemere(AlgoCleX::P521).unwrap();
+        let recipient_x = cle_publique(&recipient_x_prive);
+        let (recipient_pq_priv, _pub_der, pub_raw) =
+            kem::generer_mlkem(kem::MlkemParam::Mlkem1024).unwrap();
+
+        let cle = [0x91u8; TAILLE_CLE_SECRETE];
+        let entry = chiffrer_cle_secrete_v2_hybride(
+            &cle,
+            &recipient_x,
+            &pub_raw,
+            "mlkem-1024",
+            &sk,
+            &domaines(),
+        )
+        .unwrap();
+
+        assert_eq!(entry.encAlgo, "secp521r1");
+        assert_eq!(entry.pqcEncAlgo.as_deref(), Some("mlkem-1024"));
+
+        let decrypted =
+            dechiffrer_cle_secrete_v2_hybride(
+                &entry,
+                &recipient_x_prive,
+                recipient_pq_priv.as_ref(),
+                &vk,
+            )
+                .unwrap();
         assert_eq!(cle, decrypted);
     }
 

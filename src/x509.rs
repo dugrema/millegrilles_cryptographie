@@ -15,7 +15,7 @@ use multihash::Multihash;
 use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1TimeRef};
 use openssl::error::ErrorStack;
 use openssl::nid::Nid;
-use openssl::pkey::{KeyType, PKey, Private, Public};
+use openssl::pkey::{PKey, Private, Public};
 use openssl::stack::Stack;
 use openssl::x509::{X509, X509Extension, X509Ref, X509Req, X509ReqRef};
 use x509_parser::parse_x509_certificate;
@@ -43,45 +43,12 @@ const OID_X_PQC_KEY: &str = "1.2.3.4.8";
 // Cle KEM portees par les extensions X-Key / X-PQC-Key (§7.2)
 // ---------------------------------------------------------------------------
 
-/// Algorithme KEM classique, code au 1er octet de l'extension X-Key (§7.2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AlgoCleX {
-    X25519,
-    /// Exception : X448 n'est utilise que pour les cles de secours (backup),
-    /// le cas de base des entites est X25519 (D-012).
-    X448,
-}
+// AlgoCleX (algorithme KEM classique, code au 1er octet de l'extension X-Key)
+// est defini dans le module cle_x — re-exporte ici pour preserver le chemin
+// public `x509::AlgoCleX`.
+pub use crate::cle_x::AlgoCleX;
 
 impl AlgoCleX {
-    pub fn code(&self) -> u8 {
-        match self {
-            AlgoCleX::X25519 => 0x01,
-            AlgoCleX::X448 => 0x02,
-        }
-    }
-
-    pub fn depuis_code(code: u8) -> Option<Self> {
-        match code {
-            0x01 => Some(AlgoCleX::X25519),
-            0x02 => Some(AlgoCleX::X448),
-            _ => None,
-        }
-    }
-
-    pub fn nom(&self) -> &'static str {
-        match self {
-            AlgoCleX::X25519 => "x25519",
-            AlgoCleX::X448 => "x448",
-        }
-    }
-
-    pub fn pub_len(&self) -> usize {
-        match self {
-            AlgoCleX::X25519 => 32,
-            AlgoCleX::X448 => 56,
-        }
-    }
-
     /// Valide et emballe des octets bruts dans un `ClePubliqueX`.
     pub fn let_key(&self, bytes: Vec<u8>) -> Result<ClePubliqueX, Error> {
         ClePubliqueX::new(*self, bytes)
@@ -188,11 +155,12 @@ impl AlgoClePQ {
     }
 }
 
-/// Enveloppe d'une cle privee de chiffrement classique (X25519 ou X448).
+/// Enveloppe d'une cle privee de chiffrement classique (X25519, X448,
+/// P-384 ou P-521).
 ///
 /// Detecte automatiquement l'algorithme a partir du PEM charge.
-/// Cette enumeration permet de traiter uniformement X25519 et X448 sans
-/// coder en dur le type de la cle dans `EnveloppePrivee`.
+/// Cette enumeration permet de traiter uniformement les algorithmes classiques
+/// sans coder en dur le type de la cle dans `EnveloppePrivee`.
 #[derive(Clone, Debug)]
 pub struct PrivateKeyEncryptionKey {
     pub algo: AlgoCleX,
@@ -200,29 +168,18 @@ pub struct PrivateKeyEncryptionKey {
 }
 
 impl PrivateKeyEncryptionKey {
-    /// Parse un PEM et detecte automatiquement X25519 ou X448.
-    /// Lance une erreur si la cle n'est pas une cle ECDH valide.
+    /// Parse un PEM et detecte automatiquement l'algorithme (X25519, X448,
+    /// P-384/secp384r1, P-521/secp521r1). Lance une erreur si la cle n'est
+    /// pas une cle ECDH valide.
     pub fn depuis_pem(pem: &str) -> Result<Self, Error> {
         let pkey = PKey::private_key_from_pem(pem.as_bytes())
             .map_err(|e| Error::String(format!("PrivateKeyEncryptionKey: echec du chargement PEM : {:?}", e)))?;
 
-        let algo = match pkey.id() {
-            openssl::pkey::Id::X25519 => AlgoCleX::X25519,
-            openssl::pkey::Id::X448 => AlgoCleX::X448,
-            _ => {
-                // Fallback: essayer is_a pour les cles chargees via fournisseur.
-                if pkey.is_a(openssl::pkey::KeyType::X25519) {
-                    AlgoCleX::X25519
-                } else if pkey.is_a(openssl::pkey::KeyType::X448) {
-                    AlgoCleX::X448
-                } else {
-                    return Err(Error::String(format!(
-                        "PrivateKeyEncryptionKey: cle PEM inattendue (id={:?})",
-                        pkey.id()
-                    )));
-                }
-            }
-        };
+        // Detection du type de cle (id OpenSSL + courbe EC via le groupe).
+        let algo = crate::cle_x::algo_depuis_cle(pkey.as_ref()).map_err(|e| Error::String(format!(
+            "PrivateKeyEncryptionKey: cle PEM inattendue (id={:?}) : {:?}",
+            pkey.id(), e
+        )))?;
 
         Ok(Self { algo, key: pkey })
     }
@@ -884,8 +841,12 @@ pub fn verifier_correspondance_cles_chiffrement(
                 cert_x.algo, runtime_x.algo)));
         }
 
-        let pub_raw = runtime_x.key.raw_public_key().map_err(|e| Error::String(format!(
-            "verifier_correspondance_cles_chiffrement: extraction cle publique brute X runtime impossible: {:?}", e)))?;
+        // Extraction de la cle publique brute adaptee a l'algorithme — les cles
+        // EC (P-384/P-521) ne supportent pas EVP raw public keys (point SEC1
+        // X||Y a la place), voir cle_x::cle_publique_brute.
+        let pub_raw = crate::cle_x::cle_publique_brute(runtime_x.key.as_ref(), cert_x.algo)
+            .map_err(|e| Error::String(format!(
+                "verifier_correspondance_cles_chiffrement: extraction cle publique brute X runtime impossible: {:?}", e)))?;
         if pub_raw != cert_x.bytes {
             return Err(Error::Str(
                 "verifier_correspondance_cles_chiffrement: X-Key divergent — la cle publique du certificat et la cle privee runtime ne correspondent pas"));
@@ -1439,25 +1400,44 @@ CxR9J0e6AiB3ywVZfsWla4cqZuc+lSJgrXgzYf/DIafo1fFdE/3AlQ==
     // ── Correspondance X-Key / X-PQC-Key ↔ cles runtime (fail-closed, G1) ──
 
     fn cle_runtime_x(algo: AlgoCleX) -> PrivateKeyEncryptionKey {
-        let pair = match algo {
-            AlgoCleX::X25519 => PKey::generate_x25519().expect("generate_x25519"),
-            AlgoCleX::X448 => PKey::generate_x448().expect("generate_x448"),
-        };
+        let pair = crate::cle_x::generer_pair_ephemere(algo).expect("generer_pair_ephemere");
         let pem = pair.private_key_to_pem_pkcs8().expect("pem pkcs8");
         PrivateKeyEncryptionKey::depuis_pem(&String::from_utf8_lossy(&pem)).expect("depuis_pem")
+    }
+
+    /// Cle publique brute de la cle runtime (adaptee a l'algorithme — les cles
+    /// EC n'ont pas d'encodage raw OpenSSL).
+    fn pub_raw_runtime(runtime: &PrivateKeyEncryptionKey) -> Vec<u8> {
+        crate::cle_x::cle_publique_brute(runtime.key.as_ref(), runtime.algo).expect("cle_publique_brute")
     }
 
     #[test]
     fn correspondance_x_key_ok() {
         let runtime = cle_runtime_x(AlgoCleX::X25519);
-        let cert_x = ClePubliqueX::new(AlgoCleX::X25519, runtime.key.raw_public_key().unwrap()).unwrap();
+        let cert_x = ClePubliqueX::new(AlgoCleX::X25519, pub_raw_runtime(&runtime)).unwrap();
         verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).expect("correspondance OK");
     }
 
     #[test]
     fn correspondance_x_key_ok_x448() {
         let runtime = cle_runtime_x(AlgoCleX::X448);
-        let cert_x = ClePubliqueX::new(AlgoCleX::X448, runtime.key.raw_public_key().unwrap()).unwrap();
+        let cert_x = ClePubliqueX::new(AlgoCleX::X448, pub_raw_runtime(&runtime)).unwrap();
+        verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).expect("correspondance OK");
+    }
+
+    #[test]
+    fn correspondance_x_key_ok_p384() {
+        let runtime = cle_runtime_x(AlgoCleX::P384);
+        assert_eq!(AlgoCleX::P384, runtime.algo);
+        let cert_x = ClePubliqueX::new(AlgoCleX::P384, pub_raw_runtime(&runtime)).unwrap();
+        verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).expect("correspondance OK");
+    }
+
+    #[test]
+    fn correspondance_x_key_ok_p521() {
+        let runtime = cle_runtime_x(AlgoCleX::P521);
+        assert_eq!(AlgoCleX::P521, runtime.algo);
+        let cert_x = ClePubliqueX::new(AlgoCleX::P521, pub_raw_runtime(&runtime)).unwrap();
         verifier_correspondance_cles_chiffrement(Some(&cert_x), None, Some(&runtime), None).expect("correspondance OK");
     }
 
