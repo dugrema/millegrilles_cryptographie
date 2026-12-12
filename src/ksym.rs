@@ -47,13 +47,13 @@ pub struct CleSecreteHybride {
 
     /// ML-KEM-1024 private key as PKCS#8 PEM string (~1700 bytes).
     /// Used for re-encrypting Ksym at rest (defense-in-depth).
-    pub mlkem_private_key_pem: String,
+    pub pqckey_private_key_pem: String,
 
     /// X448 public key (56 raw bytes). Used for verification of encrypted Ksym.
     pub x448_public_key: [u8; X448_PUB_LEN],
 
     /// ML-KEM-1024 raw public key (1568 bytes). Used for verifying encrypted Ksym.
-    pub mlkem_public_key_raw: [u8; MLKEM1024_PUB_LEN],
+    pub pqckey_public_key_raw: [u8; MLKEM1024_PUB_LEN],
 
     /// Derived XChaCha20Poly1305 key: blake2s-256(x448_private_key).
     /// Computed once at generation, cached to avoid redundant hashing.
@@ -81,15 +81,15 @@ impl CleSecreteHybride {
         // ── Generate ML-KEM-1024 keypair ───────────────────────────────────
         // generer_mlkem returns (privkey, SPKI DER, raw key bytes).
         // We only need the raw key bytes directly — no need to re-parse.
-        let (mlkem_priv, _pub_der, raw_pub) = kem::generer_mlkem(MLKEM_PARAM)?;
+        let (pqckey_priv, _pub_der, raw_pub) = kem::generer_mlkem(MLKEM_PARAM)?;
 
-        let mlkem_pub_raw: [u8; MLKEM1024_PUB_LEN] = raw_pub
+        let pqckey_pub_raw: [u8; MLKEM1024_PUB_LEN] = raw_pub
             .try_into()
             .map_err(|_| Error::Str("ksym: taille clé publique ML-KEM incorrecte"))?;
 
         // Serialize ML-KEM private key to PKCS#8 PEM for safe storage
-        let mlkem_priv_pem = String::from_utf8(
-            mlkem_priv.private_key_to_pem_pkcs8()
+        let pqckey_priv_pem = String::from_utf8(
+            pqckey_priv.private_key_to_pem_pkcs8()
                 .map_err(|e| Error::String(format!("ksym: PKCS#8 PEM encodage : {:?}", e)))?,
         )
         .map_err(|_| Error::Str("ksym: PEM non UTF-8"))?;
@@ -99,27 +99,27 @@ impl CleSecreteHybride {
 
         Ok(Self {
             x448_private_key: x448_priv_bytes,
-            mlkem_private_key_pem: mlkem_priv_pem,
+            pqckey_private_key_pem: pqckey_priv_pem,
             x448_public_key: x448_pub,
-            mlkem_public_key_raw: mlkem_pub_raw,
+            pqckey_public_key_raw: pqckey_pub_raw,
             chacha_key,
         })
     }
 
     /// Serialize the hybrid key to a packed binary format for storage in config.
     ///
-    /// Layout: `[x448_priv: 56][mlkem_pem_len: 4 LE][mlkem_pem: var][x448_pub: 56][mlkem_pub: 1568]`
+    /// Layout: `[x448_priv: 56][pqckey_pem_len: 4 LE][pqckey_pem: var][x448_pub: 56][mlkem_pub: 1568]`
     ///
     /// Typical total size: ~1,684 bytes (before encryption and base64).
     pub fn serialiser(&self) -> Vec<u8> {
-        let pem_bytes = self.mlkem_private_key_pem.as_bytes();
+        let pem_bytes = self.pqckey_private_key_pem.as_bytes();
         let total = X448_PRIV_LEN + 4 + pem_bytes.len() + X448_PUB_LEN + MLKEM1024_PUB_LEN;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&self.x448_private_key);
         out.extend_from_slice(&(pem_bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(pem_bytes);
         out.extend_from_slice(&self.x448_public_key);
-        out.extend_from_slice(&self.mlkem_public_key_raw);
+        out.extend_from_slice(&self.pqckey_public_key_raw);
         out
     }
 
@@ -142,7 +142,7 @@ impl CleSecreteHybride {
         ]) as usize;
         offset += 4;
 
-        let mlkem_priv_pem = String::from_utf8(bytes[offset..offset + pem_len].to_vec())
+        let pqckey_priv_pem = String::from_utf8(bytes[offset..offset + pem_len].to_vec())
             .map_err(|_| Error::Str("ksym: PEM non UTF-8 après désérialisation"))?;
         offset += pem_len;
 
@@ -157,9 +157,9 @@ impl CleSecreteHybride {
 
         Ok(Self {
             x448_private_key: x448_priv,
-            mlkem_private_key_pem: mlkem_priv_pem,
+            pqckey_private_key_pem: pqckey_priv_pem,
             x448_public_key: x448_pub,
-            mlkem_public_key_raw: mlkem_pub,
+            pqckey_public_key_raw: mlkem_pub,
             chacha_key,
         })
     }
@@ -189,21 +189,21 @@ pub fn derive_ksym_chacha_key(x448_private: &[u8; X448_PRIV_LEN]) -> [u8; CHACHA
 #[derive(Clone, Debug)]
 pub struct EncryptedKsymPayload {
     /// ML-KEM-1024 encapsulation ciphertext (1568 bytes).
-    pub mlkem_ct: Vec<u8>,
+    pub pqckey_ct: Vec<u8>,
     /// ML-KEM-1024 shared secret (32 bytes) — for verification after decapsulation.
-    pub mlkem_shared_secret: Vec<u8>,
+    pub pqckey_shared_secret: Vec<u8>,
     /// Encapsulated (raw, not PEM) ML-KEM public key used for encapsulation.
     /// Needed to identify which algorithm variant was used.
-    pub mlkem_pub_raw: Vec<u8>,
+    pub pqckey_pub_raw: Vec<u8>,
 }
 
 impl EncryptedKsymPayload {
     /// Create a new encapsulation result from raw values.
-    pub fn new(mlkem_ct: Vec<u8>, mlkem_shared_secret: Vec<u8>, mlkem_pub_raw: Vec<u8>) -> Self {
+    pub fn new(pqckey_ct: Vec<u8>, pqckey_shared_secret: Vec<u8>, pqckey_pub_raw: Vec<u8>) -> Self {
         Self {
-            mlkem_ct,
-            mlkem_shared_secret,
-            mlkem_pub_raw,
+            pqckey_ct,
+            pqckey_shared_secret,
+            pqckey_pub_raw,
         }
     }
 }
@@ -211,19 +211,19 @@ impl EncryptedKsymPayload {
 /// ML-KEM encapsulation for the Ksym PQC integrity path.
 /// Returns the encapsulation payload (ciphertext + shared secret).
 pub fn encapsuler_ksym(
-    mlkem_pub_raw: &[u8; MLKEM1024_PUB_LEN],
+    pqckey_pub_raw: &[u8; MLKEM1024_PUB_LEN],
 ) -> Result<EncryptedKsymPayload, Error> {
-    let (ct, shared_secret) = kem::encapsuler_raw(MLKEM_PARAM, mlkem_pub_raw)?;
-    Ok(EncryptedKsymPayload::new(ct, shared_secret, mlkem_pub_raw.to_vec()))
+    let (ct, shared_secret) = kem::encapsuler_raw(MLKEM_PARAM, pqckey_pub_raw)?;
+    Ok(EncryptedKsymPayload::new(ct, shared_secret, pqckey_pub_raw.to_vec()))
 }
 
 /// Decapsulate a shared secret from ML-KEM ciphertext using a PKCS#8 PEM private key.
 pub fn decapsuler_ksym(
     ciphertext: &[u8],
-    mlkem_priv_pem: &str,
+    pqckey_priv_pem: &str,
 ) -> Result<Vec<u8>, Error> {
     // Convert PEM to DER (decapsuler_der expects PKCS#8 DER)
-    let pkey = PKey::private_key_from_pem(mlkem_priv_pem.as_bytes())
+    let pkey = PKey::private_key_from_pem(pqckey_priv_pem.as_bytes())
         .map_err(|e| Error::String(format!("ksym: échec chargement PEM : {:?}", e)))?;
     let priv_der = pkey.private_key_to_der()
         .map_err(|e| Error::String(format!("ksym: DER encodage : {:?}", e)))?;
@@ -356,8 +356,8 @@ mod tests {
         assert_eq!(ksym.x448_public_key.len(), X448_PUB_LEN);
 
         // ML-KEM keys are valid
-        assert_eq!(ksym.mlkem_public_key_raw.len(), MLKEM1024_PUB_LEN);
-        assert!(!ksym.mlkem_private_key_pem.is_empty());
+        assert_eq!(ksym.pqckey_public_key_raw.len(), MLKEM1024_PUB_LEN);
+        assert!(!ksym.pqckey_private_key_pem.is_empty());
 
         // ChaCha key is 32 bytes
         assert_eq!(ksym.chacha_key.len(), CHACHA_KEY_LEN);
@@ -366,7 +366,7 @@ mod tests {
         assert!(ksym.chacha_key.iter().any(|b| *b != 0));
 
         // ML-KEM PEM is valid PKCS#8
-        let pkey = PKey::private_key_from_pem(ksym.mlkem_private_key_pem.as_bytes())
+        let pkey = PKey::private_key_from_pem(ksym.pqckey_private_key_pem.as_bytes())
             .expect("ML-KEM PEM valide");
         assert!(pkey.is_a(openssl::pkey::KeyType::ML_KEM_1024));
     }
@@ -380,8 +380,8 @@ mod tests {
         // All fields match
         assert_eq!(ksym.x448_private_key, restored.x448_private_key);
         assert_eq!(ksym.x448_public_key, restored.x448_public_key);
-        assert_eq!(ksym.mlkem_public_key_raw, restored.mlkem_public_key_raw);
-        assert_eq!(ksym.mlkem_private_key_pem, restored.mlkem_private_key_pem);
+        assert_eq!(ksym.pqckey_public_key_raw, restored.pqckey_public_key_raw);
+        assert_eq!(ksym.pqckey_private_key_pem, restored.pqckey_private_key_pem);
         assert_eq!(ksym.chacha_key, restored.chacha_key);
     }
 
@@ -390,9 +390,9 @@ mod tests {
         let ksym = CleSecreteHybride::generer().expect("generer");
         let serialized = ksym.serialiser();
 
-        eprintln!("DEBUG: serialized.len()={}, pem.len()={}", serialized.len(), ksym.mlkem_private_key_pem.len());
+        eprintln!("DEBUG: serialized.len()={}, pem.len()={}", serialized.len(), ksym.pqckey_private_key_pem.len());
 
-        let pem_bytes = ksym.mlkem_private_key_pem.as_bytes();
+        let pem_bytes = ksym.pqckey_private_key_pem.as_bytes();
         let attendu = X448_PRIV_LEN + 4 + pem_bytes.len() + X448_PUB_LEN + MLKEM1024_PUB_LEN;
         assert_eq!(serialized.len(), attendu);
         // ML-KEM-1024 PKCS#8 PEM is large (~4.5 KB), total is ~6.1 KB
@@ -411,16 +411,16 @@ mod tests {
     fn encapsuler_decapsuler_ksym_roundtrip() {
         let ksym = CleSecreteHybride::generer().expect("generer");
 
-        let payload = encapsuler_ksym(&ksym.mlkem_public_key_raw)
+        let payload = encapsuler_ksym(&ksym.pqckey_public_key_raw)
             .expect("encapsuler");
 
-        assert_eq!(payload.mlkem_ct.len(), MLKEM_PARAM.ct_len());
-        assert_eq!(payload.mlkem_shared_secret.len(), MLKEM_PARAM.ss_len());
+        assert_eq!(payload.pqckey_ct.len(), MLKEM_PARAM.ct_len());
+        assert_eq!(payload.pqckey_shared_secret.len(), MLKEM_PARAM.ss_len());
 
         // Decapsulate with private key PEM
-        let shared = decapsuler_ksym(&payload.mlkem_ct, &ksym.mlkem_private_key_pem)
+        let shared = decapsuler_ksym(&payload.pqckey_ct, &ksym.pqckey_private_key_pem)
             .expect("decapsuler");
-        assert_eq!(shared, payload.mlkem_shared_secret);
+        assert_eq!(shared, payload.pqckey_shared_secret);
     }
 
     #[test]

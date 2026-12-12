@@ -617,13 +617,13 @@ impl EnveloppePrivee {
         }
     }
 
-    pub fn from_str<C,K,A>(cert: C, key: K, ca: A, x25519_key: &str, mlkem_key: Option<&str>) -> Result<Self, Error>
+    pub fn from_str<C,K,A>(cert: C, key: K, ca: A, xkey: &str, pqckey: Option<&str>) -> Result<Self, Error>
         where C: AsRef<str>, K: ToString, A: ToString
     {
         let cert = cert.as_ref();
         let key = key.to_string();
         let ca = ca.to_string();
-        let x25519_pem = x25519_key.to_string();
+        let xkey_pem = xkey.to_string();
 
         debug!("EnveloppePrivee.from_str cert\n{}\nca\n{}", cert, ca);
 
@@ -641,10 +641,10 @@ impl EnveloppePrivee {
         };
 
         // Classical encryption key: auto-detect X25519 or X448 from PEM (mandatory)
-        let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&x25519_pem)?;
+        let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&xkey_pem)?;
 
         // PQC encryption key: optional, auto-detect ML-KEM variant
-        let private_post_quantum_encryption_key = mlkem_key
+        let private_post_quantum_encryption_key = pqckey
             .map(|pem| PrivateKeyPostQuantumEncryptionKey::depuis_pem(pem))
             .transpose()?;
 
@@ -662,7 +662,7 @@ impl EnveloppePrivee {
         Ok(enveloppe)
     }
 
-    pub fn from_files(cert: &PathBuf, key: &PathBuf, ca: &PathBuf, x25519_key: &PathBuf, mlkem_key: Option<&Path>) -> Result<Self, Error> {
+    pub fn from_files(cert: &PathBuf, key: &PathBuf, ca: &PathBuf, xkey: &PathBuf, pqckey: Option<&Path>) -> Result<Self, Error> {
         let chaine_pem_string = match read_to_string(cert) {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files Erreur read_to_string cert : {:?}", e)))?
@@ -675,23 +675,23 @@ impl EnveloppePrivee {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files Erreur read_to_string ca : {:?}", e)))?
         };
-        let x25519_pem = match read_to_string(x25519_key) {
+        let xkey_pem = match read_to_string(xkey) {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files Erreur read_to_string x25519 key : {:?}", e)))?
         };
-        let mlkem_pem = mlkem_key.and_then(|p| read_to_string(p).ok());
+        let pqckey_pem = pqckey.and_then(|p| read_to_string(p).ok());
 
-        EnveloppePrivee::from_str(chaine_pem_string, cle_privee_pem, ca_pem, &x25519_pem, mlkem_pem.as_deref())
+        EnveloppePrivee::from_str(chaine_pem_string, cle_privee_pem, ca_pem, &xkey_pem, pqckey_pem.as_deref())
     }
 
-    pub fn from_str_combined<K, A>(key_cert: K, ca: A, x25519_key: &str, mlkem_key: Option<&str>) -> Result<Self, Error>
+    pub fn from_str_combined<K, A>(key_cert: K, ca: A, xkey: &str, pqckey: Option<&str>) -> Result<Self, Error>
     where
         K: AsRef<str>,
         A: ToString,
     {
         let key_cert_str = key_cert.as_ref();
         let ca_str = ca.to_string();
-        let x25519_pem = x25519_key.to_string();
+        let xkey_pem = xkey.to_string();
 
         debug!("EnveloppePrivee.from_str_combined key_cert\nca\n{}", ca_str);
 
@@ -709,10 +709,10 @@ impl EnveloppePrivee {
         };
 
         // Classical encryption key: auto-detect X25519 or X448 from PEM (mandatory)
-        let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&x25519_pem)?;
+        let private_encryption_key = PrivateKeyEncryptionKey::depuis_pem(&xkey_pem)?;
 
         // PQC encryption key: optional, auto-detect
-        let private_post_quantum_encryption_key = mlkem_key
+        let private_post_quantum_encryption_key = pqckey
             .map(|pem| PrivateKeyPostQuantumEncryptionKey::depuis_pem(pem))
             .transpose()?;
 
@@ -733,7 +733,7 @@ impl EnveloppePrivee {
         Ok(enveloppe)
     }
 
-    pub fn from_files_combined(key_cert: &PathBuf, ca: &PathBuf, x25519_key: &PathBuf, mlkem_key: Option<&Path>) -> Result<Self, Error> {
+    pub fn from_files_combined(key_cert: &PathBuf, ca: &PathBuf, xkey: &PathBuf, pqckey: Option<&Path>) -> Result<Self, Error> {
         let key_cert_str = match read_to_string(key_cert) {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files_combined Erreur read_to_string key_cert : {:?}", e)))?
@@ -742,13 +742,13 @@ impl EnveloppePrivee {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files_combined Erreur read_to_string ca : {:?}", e)))?
         };
-        let x25519_pem = match read_to_string(x25519_key) {
+        let xkey_pem = match read_to_string(xkey) {
             Ok(inner) => inner,
             Err(e) => Err(Error::String(format!("EnveloppePrivee from_files_combined Erreur read_to_string x25519 key : {:?}", e)))?
         };
-        let mlkem_pem = mlkem_key.and_then(|p| read_to_string(p).ok());
+        let pqckey_pem = pqckey.and_then(|p| read_to_string(p).ok());
 
-        EnveloppePrivee::from_str_combined(key_cert_str, ca_pem, &x25519_pem, mlkem_pem.as_deref())
+        EnveloppePrivee::from_str_combined(key_cert_str, ca_pem, &xkey_pem, pqckey_pem.as_deref())
     }
 
     fn verifier_correspondance(&self) -> Result<(), Error> {
@@ -820,7 +820,7 @@ impl EnveloppePrivee {
 ///   doit porter le meme algorithme et la meme cle publique brute.
 /// - **X-PQC-Key**: `runtime_pq` doit etre present (sinon fatal — le
 ///   certificat annoncerait une capacite PQC que l'instance ne peut pas
-///   utiliser: `MLKEMKEYFILE` doit etre deploie avec l'emission du
+///   utiliser: `PQCKEYFILE` doit etre deploie avec l'emission du
 ///   certificat), avec le meme algorithme et la meme cle publique brute
 ///   (extraite via SPKI DER — requiert la feature `kem`; sans elle seul
 ///   l'algorithme est verifie).
@@ -856,7 +856,7 @@ pub fn verifier_correspondance_cles_chiffrement(
     // ── Moitie post-quantique: extension X-PQC-Key ↔ private_post_quantum_encryption_key ──
     if let Some(cert_pq) = x_pqc_cert {
         let runtime_pq = runtime_pq.ok_or_else(|| Error::Str(
-            "verifier_correspondance_cles_chiffrement: certificat declare l'extension X-PQC-Key mais aucune cle privee ML-KEM n'est configuree (MLKEMKEYFILE)"))?;
+            "verifier_correspondance_cles_chiffrement: certificat declare l'extension X-PQC-Key mais aucune cle privee ML-KEM n'est configuree (PQCKEYFILE)"))?;
 
         if runtime_pq.algo != cert_pq.algo {
             return Err(Error::String(format!(
@@ -1483,7 +1483,7 @@ CxR9J0e6AiB3ywVZfsWla4cqZuc+lSJgrXgzYf/DIafo1fFdE/3AlQ==
     #[cfg(all(feature = "openssl", feature = "kem"))]
     #[test]
     fn correspondance_x_pqc_cle_runtime_absente_echoue() {
-        // Le certificat declare X-PQC-Key mais MLKEMKEYFILE n'est pas deploie:
+        // Le certificat declare X-PQC-Key mais PQCKEYFILE n'est pas deploie:
         // fatal — la capacite annoncee serait inutilisable.
         let cert_pq = ClePubliquePQ::new(AlgoClePQ::Mlkem1024, vec![0u8; 1568]).unwrap();
         assert!(verifier_correspondance_cles_chiffrement(None, Some(&cert_pq), None, None).is_err());

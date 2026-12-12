@@ -200,7 +200,7 @@ impl<'a> DechiffrageInterMillegrille<'a> {
     /// structuree — aucun parsing JSON, aucun workaround d'escape (l'ancien
     /// retry `JsonUnescapeIter` est supprime: il etait le symptome du
     /// JSON-in-string). Hybrid entries use the ML-KEM private key when
-    /// configured (MLKEMKEYFILE).
+    /// configured (PQCKEYFILE).
     fn dechiffrer_entree_v2(
         &self,
         entree: &CleEntreeV2,
@@ -215,7 +215,7 @@ impl<'a> DechiffrageInterMillegrille<'a> {
         let x_priv = &enveloppe_privee.private_encryption_key.key;
         let secret = if entree.est_hybride() {
             let pq = enveloppe_privee.private_post_quantum_encryption_key.as_ref()
-                .ok_or(Error::Str("DechiffrageInterMillegrille Entree V2 hybride sans cle privee ML-KEM configuree (MLKEMKEYFILE)"))?;
+                .ok_or(Error::Str("DechiffrageInterMillegrille Entree V2 hybride sans cle privee ML-KEM configuree (PQCKEYFILE)"))?;
             cle_entree::dechiffrer_cle_secrete_v2_hybride(entree, x_priv, pq.key.as_ref(), sender)?
         } else {
             cle_entree::dechiffrer_cle_secrete_v2(entree, x_priv, sender)?

@@ -899,7 +899,7 @@ mod tests_v2 {
         let cle_ed = PKey::generate_ed25519().unwrap();
         let cle_x = cle_x::generer_pair_ephemere(algo_x).unwrap();
 
-        let (cle_pqc_ext, mlkem_priv) = if avec_pqc {
+        let (cle_pqc_ext, pqckey_priv) = if avec_pqc {
             let (priv_pq, _pub_der, pub_raw) = kem::generer_mlkem(MlkemParam::Mlkem768).unwrap();
             let ext = ClePubliquePQ::new(AlgoClePQ::Mlkem768, pub_raw).unwrap();
             let runtime = PrivateKeyPostQuantumEncryptionKey { algo: AlgoClePQ::Mlkem768, key: priv_pq };
@@ -930,7 +930,7 @@ mod tests_v2 {
             vec![cert_pem.clone()],
             cert_pem,
             String::new(),
-            mlkem_priv,
+            pqckey_priv,
         );
         (enveloppe, signing_key)
     }
@@ -1312,9 +1312,9 @@ mod tests_v2 {
     fn override_cle_pqc_force_hybride() {
         // Override PQC sur un certificat classique-seul → entree hybride.
         let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, false);
-        let (mlkem_priv, _der, mlkem_pub_raw) = kem::generer_mlkem(MlkemParam::Mlkem1024).unwrap();
+        let (pqckey_priv, _der, pqckey_pub_raw) = kem::generer_mlkem(MlkemParam::Mlkem1024).unwrap();
         let options = OptionsChiffrageCles {
-            cle_pqc: Some((&AlgoClePQ::Mlkem1024, &mlkem_pub_raw)),
+            cle_pqc: Some((&AlgoClePQ::Mlkem1024, &pqckey_pub_raw)),
             ..Default::default()
         };
         let cle = [0x24u8; 32];
@@ -1333,7 +1333,7 @@ mod tests_v2 {
         let secret = cle_entree::dechiffrer_cle_secrete_v2_hybride(
             entree,
             &enveloppe.private_encryption_key.key,
-            mlkem_priv.as_ref(),
+            pqckey_priv.as_ref(),
             &sender_sk.verifying_key(),
         ).unwrap();
         assert_eq!(cle, secret);

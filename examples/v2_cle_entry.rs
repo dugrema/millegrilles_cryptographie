@@ -12,7 +12,7 @@
 //! message (the CA verifies the keyId signature against the sender
 //! certificate, D-001) — for the harness, that is `manager.pem` (combined
 //! key+cert; only the first PEM block is read). The recipient X25519 key is
-//! the KeyMaster's classical encryption key (`X25519KEYFILE`).
+//! the KeyMaster's classical encryption key (`XKEYFILE`).
 //!
 //! Prints the JSON payload to stdout; pipe it to the harness:
 //!

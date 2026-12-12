@@ -171,16 +171,16 @@ fn kdf_classique(shared: &[u8], eph_pub: &[u8]) -> [u8; 32] {
     h
 }
 
-/// Hybrid KDF: `blake2s-256(mlkem_shared || x25519_shared || enc_pqc || ephPub)`.
+/// Hybrid KDF: `blake2s-256(pqckey_shared || x25519_shared || enc_pqc || ephPub)`.
 fn kdf_hybride(
-    mlkem_shared: &[u8],
+    pqckey_shared: &[u8],
     shared: &[u8],
     enc_pqc: &[u8],
     eph_pub: &[u8],
 ) -> [u8; 32] {
     let mut buf =
-        Vec::with_capacity(mlkem_shared.len() + shared.len() + enc_pqc.len() + eph_pub.len());
-    buf.extend_from_slice(mlkem_shared);
+        Vec::with_capacity(pqckey_shared.len() + shared.len() + enc_pqc.len() + eph_pub.len());
+    buf.extend_from_slice(pqckey_shared);
     buf.extend_from_slice(shared);
     buf.extend_from_slice(enc_pqc);
     buf.extend_from_slice(eph_pub);
@@ -286,7 +286,7 @@ pub fn chiffrer_cle_secrete_v2_hybride(
     let eph_pub_raw = cle_x::cle_publique_brute(eph.as_ref(), eph_algo)?;
 
     // 3. ML-KEM encapsulation.
-    let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, recipient_pq_pub_raw)?;
+    let (enc_pqc, shared_pqckey) = kem::encapsuler_raw(param, recipient_pq_pub_raw)?;
 
     // 4. Classical ECDH.
     let shared_x = ecdh_partage(eph.as_ref(), recipient_x_pub, eph_algo)?;
@@ -295,7 +295,7 @@ pub fn chiffrer_cle_secrete_v2_hybride(
     let keyid = calculer_keyid(sender_ed_priv, domaines, &eph_pub_raw)?;
 
     // 6. Hybrid KDF (key only) + 7. Random nonce + 8. Encrypt.
-    let chacha_key = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
+    let chacha_key = kdf_hybride(&shared_pqckey, &shared_x, &enc_pqc, &eph_pub_raw);
     let mut nonce_bytes = [0u8; TAILLE_NONCE];
     openssl::rand::rand_bytes(&mut nonce_bytes).expect("rand_bytes failed"); // Random nonce (D-004)
     let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
@@ -423,12 +423,12 @@ pub fn dechiffrer_cle_secrete_v2_hybride(
 
     // ML-KEM decapsulation, then classical ECDH (order of fields in the KDF is
     // fixed by the design; order of computation here is irrelevant).
-    let shared_mlkem = kem::decapsuler_pkey(cle_pq_privee, &enc_pqc)?;
+    let shared_pqckey = kem::decapsuler_pkey(cle_pq_privee, &enc_pqc)?;
 
     let eph_pub = cle_x::pkey_publique_depuis_brut(eph_algo, &eph_pub_raw)?;
     let shared_x = ecdh_partage(recipient_x_priv.as_ref(), &eph_pub, eph_algo)?;
 
-    let chacha_key = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
+    let chacha_key = kdf_hybride(&shared_pqckey, &shared_x, &enc_pqc, &eph_pub_raw);
 
     let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
     let plaintext = aead
@@ -469,7 +469,7 @@ pub fn calculer_backup_key_id(pub_key_bytes: &[u8]) -> String {
 /// Unlike key entries, the backup wrap has **no keyId signature** — the CA
 /// creates it server-side (the client has no backup key access, D-013).
 ///
-/// KDF (§11.3): `data_key = BLAKE2s-256(x448_shared || mlkem_shared)`.
+/// KDF (§11.3): `data_key = BLAKE2s-256(x448_shared || pqckey_shared)`.
 /// Note this differs from the key-entry hybrid KDF (D-004): the backup wrap
 /// does not mix the ciphertext / ephemeral-pub into the KDF input.
 ///
@@ -536,10 +536,10 @@ pub fn chiffrer_cle_secrete_backup(
     let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub, algo)?;
 
     // ML-KEM encapsulation.
-    let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
+    let (enc_pqc, shared_pqckey) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
 
-    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
-    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+    // data_key = BLAKE2s-256(x448_shared || pqckey_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_pqckey);
 
     // Random nonce + encrypt.
     let mut nonce_bytes = [0u8; TAILLE_NONCE];
@@ -584,12 +584,12 @@ pub fn dechiffrer_cle_secrete_backup(
     }
 
     // ML-KEM decapsulation + X448 ECDH.
-    let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
+    let shared_pqckey = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
     let eph_pub = cle_x::pkey_publique_depuis_brut(algo, &eph_pub_raw)?;
     let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub, algo)?;
 
-    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
-    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+    // data_key = BLAKE2s-256(x448_shared || pqckey_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_pqckey);
 
     let aead = ChaCha20Poly1305::new_from_slice(&data_key).expect("cle de 32 octets");
     let plaintext = aead
@@ -603,11 +603,11 @@ pub fn dechiffrer_cle_secrete_backup(
     Ok(out)
 }
 
-/// Backup KDF (§11.3): `blake2s-256(x448_shared || mlkem_shared)`.
-fn kdf_backup(shared_x: &[u8], shared_mlkem: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(shared_x.len() + shared_mlkem.len());
+/// Backup KDF (§11.3): `blake2s-256(x448_shared || pqckey_shared)`.
+fn kdf_backup(shared_x: &[u8], shared_pqckey: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(shared_x.len() + shared_pqckey.len());
     buf.extend_from_slice(shared_x);
-    buf.extend_from_slice(shared_mlkem);
+    buf.extend_from_slice(shared_pqckey);
     let mut h = [0u8; 32];
     hacher_bytes_into(&buf, HachageCode::Blake2s256, &mut h);
     h
@@ -638,8 +638,8 @@ pub struct PayloadBackupChiffre {
 /// Encrypt an **arbitrary-length** payload to the system backup key using the
 /// true hybrid construction of §11.3 (same as [`chiffrer_cle_secrete_backup`],
 /// minus the 32-byte payload cap): ephemeral X448 ECDH + ML-KEM encapsulation,
-/// `data_key = kdf_backup(shared_x, shared_mlkem) = BLAKE2s-256(x448_shared ||
-/// mlkem_shared)`, ChaCha20-Poly1305 with a random 12-byte nonce.
+/// `data_key = kdf_backup(shared_x, shared_pqckey) = BLAKE2s-256(x448_shared ||
+/// pqckey_shared)`, ChaCha20-Poly1305 with a random 12-byte nonce.
 ///
 /// Used by the KeyMaster for the configuration table's CA entry (D-037): the
 /// serialized Ksym (~6 KB) must be protected such that decryption requires
@@ -667,10 +667,10 @@ pub fn chiffrer_payload_backup(
     let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub, algo)?;
 
     // ML-KEM encapsulation.
-    let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
+    let (enc_pqc, shared_pqckey) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
 
-    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
-    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+    // data_key = BLAKE2s-256(x448_shared || pqckey_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_pqckey);
 
     // Random nonce + encrypt (arbitrary length).
     let mut nonce_bytes = [0u8; TAILLE_NONCE];
@@ -722,14 +722,14 @@ pub fn dechiffrer_payload_backup(
     let ct = &blob[X448_PUB_LEN + TAILLE_NONCE..];
 
     // ML-KEM decapsulation (backup ML-KEM private key).
-    let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, enc_pqc)?;
+    let shared_pqckey = kem::decapsuler_pkey(backup_pq_priv, enc_pqc)?;
 
     // X448 ECDH (backup X448 private key) against the published ephemeral key.
     let eph_pub = cle_x::pkey_publique_depuis_brut(algo, eph_pub_raw)?;
     let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub, algo)?;
 
-    // data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
-    let data_key = kdf_backup(&shared_x, &shared_mlkem);
+    // data_key = BLAKE2s-256(x448_shared || pqckey_shared) (§11.3).
+    let data_key = kdf_backup(&shared_x, &shared_pqckey);
 
     let aead = ChaCha20Poly1305::new_from_slice(&data_key).expect("cle de 32 octets");
     aead.decrypt(Nonce::<ChaCha20Poly1305>::from_slice(nonce), ct)
@@ -743,7 +743,7 @@ pub fn dechiffrer_payload_backup(
 /// Result of deriving a **domain backup secret** from the system backup public
 /// key (D-020, layer 2).
 ///
-/// The secret is `kdf_backup(shared_x, shared_mlkem)` — identical to the
+/// The secret is `kdf_backup(shared_x, shared_pqckey)` — identical to the
 /// `data_key` of §11.3 — and is derived (not generated), so it is recoverable
 /// from the backup secret key alone. `enc_pub` / `pqc_enc_pub` are the
 /// re-derivation material: they are published in the backup file header so an
@@ -785,10 +785,10 @@ pub fn derivar_secret_backup_domaine(
     let shared_x = ecdh_partage(eph.as_ref(), backup_x_pub, algo)?;
 
     // ML-KEM encapsulation against the backup public key.
-    let (enc_pqc, shared_mlkem) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
+    let (enc_pqc, shared_pqckey) = kem::encapsuler_raw(param, backup_pq_pub_raw)?;
 
-    // secret = data_key = BLAKE2s-256(x448_shared || mlkem_shared) (§11.3).
-    let secret = kdf_backup(&shared_x, &shared_mlkem);
+    // secret = data_key = BLAKE2s-256(x448_shared || pqckey_shared) (§11.3).
+    let secret = kdf_backup(&shared_x, &shared_pqckey);
 
     Ok(DerivationSecretBackup {
         secret,
@@ -820,13 +820,13 @@ pub fn deduire_secret_backup_domaine(
     let enc_pqc = b64url_decode(pqc_enc_b64)?;
 
     // ML-KEM decapsulation.
-    let shared_mlkem = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
+    let shared_pqckey = kem::decapsuler_pkey(backup_pq_priv, &enc_pqc)?;
 
     // X448 ECDH against the published ephemeral public key.
     let eph_pub = cle_x::pkey_publique_depuis_brut(algo, &eph_pub_raw)?;
     let shared_x = ecdh_partage(backup_x_priv.as_ref(), &eph_pub, algo)?;
 
-    Ok(kdf_backup(&shared_x, &shared_mlkem))
+    Ok(kdf_backup(&shared_x, &shared_pqckey))
 }
 
 #[cfg(test)]
