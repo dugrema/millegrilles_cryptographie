@@ -306,6 +306,44 @@ pub fn selectionner_plan_chiffrage(
     })
 }
 
+/// Wraps a secret according to a pre-selected recipient plan
+/// ([`selectionner_plan_chiffrage`]).
+///
+/// - `plan.algo_pqc` + `plan.cle_pqc_pub` both `Some` → hybrid entry
+///   (classical ECDH + ML-KEM encapsulation).
+/// - Both `None` → classical-only entry (any X-Key algorithm: X25519, X448,
+///   P-384, P-521).
+///
+/// Used by [`chiffrer_cles_v2_avec_options`] (message wrapping) and by the
+/// outbound key-registration path (common `GeneratedSecretKey::generate`) —
+/// single dispatch point for plan → [`CleEntreeV2`].
+pub fn chiffrer_cle_secrete_v2_depuis_plan(
+    cle_secrete: &[u8; 32],
+    plan: &PlanChiffrageDestinataire,
+    sender_ed_priv: &SigningKey,
+    domaines: &[String],
+) -> Result<CleEntreeV2, Error> {
+    // Cle publique classique (X25519, X448, P-384 ou P-521) — le codec
+    // SEC1 gere les courbes EC (pas d'encodage raw OpenSSL pour elles).
+    let x_pub = cle_x::pkey_publique_depuis_brut(plan.algo_classique, &plan.cle_classique_pub)
+        .map_err(|e| Error::String(format!(
+            "chiffrer_cle_secrete_v2_depuis_plan: cle publique X-Key invalide : {:?}", e)))?;
+
+    match (plan.algo_pqc, plan.cle_pqc_pub.as_ref()) {
+        (Some(algo_pqc), Some(pq_brut)) => {
+            // Entree hybride: ECDH classique + encapsulation ML-KEM.
+            cle_entree::chiffrer_cle_secrete_v2_hybride(
+                cle_secrete, &x_pub, pq_brut, algo_pqc.nom(), sender_ed_priv, domaines,
+            )
+        }
+        (None, None) => {
+            cle_entree::chiffrer_cle_secrete_v2(cle_secrete, &x_pub, sender_ed_priv, domaines)
+        }
+        _ => Err(Error::Str(
+            "chiffrer_cle_secrete_v2_depuis_plan: plan incoherent — moitie PQC incomplete")),
+    }
+}
+
 /// V2-aware per-recipient wrapping (D-027) avec selection automatique du
 /// meilleur chiffrement disponible (docs/task.md). See
 /// [`CleChiffrageStruct::chiffrer_v2`].
@@ -340,26 +378,8 @@ pub fn chiffrer_cles_v2_avec_options(
         let fingerprint = cle.fingerprint()?;
         let plan = selectionner_plan_chiffrage(cle, options)?;
 
-        // Cle publique classique (X25519, X448, P-384 ou P-521) — le codec
-        // SEC1 gere les courbes EC (pas d'encodage raw OpenSSL pour elles).
-        let x_pub = cle_x::pkey_publique_depuis_brut(plan.algo_classique, &plan.cle_classique_pub)
-            .map_err(|e| Error::String(format!(
-                "chiffrer_cles_v2: cle publique X-Key invalide : {:?}", e)))?;
-
         // The entry struct travels typed (structfix §3.4) — no vers_json().
-        let entree = match (plan.algo_pqc, plan.cle_pqc_pub) {
-            (Some(algo_pqc), Some(pq_brut)) => {
-                // Entree hybride: ECDH classique + encapsulation ML-KEM.
-                cle_entree::chiffrer_cle_secrete_v2_hybride(
-                    cle_secrete, &x_pub, &pq_brut, algo_pqc.nom(), sender_ed_priv, domaines,
-                )?
-            }
-            (None, None) => {
-                cle_entree::chiffrer_cle_secrete_v2(cle_secrete, &x_pub, sender_ed_priv, domaines)?
-            }
-            _ => return Err(Error::Str(
-                "chiffrer_cles_v2: plan incoherent — moitie PQC incomplete")),
-        };
+        let entree = chiffrer_cle_secrete_v2_depuis_plan(cle_secrete, &plan, sender_ed_priv, domaines)?;
         debug!(
             "chiffrer_cles_v2: destinataire {} — chiffrement {}: {}",
             fingerprint,
@@ -1335,6 +1355,77 @@ mod tests_v2 {
             &[],
             &options,
         ).is_err());
+    }
+
+    #[test]
+    fn plan_helper_classique_tous_algorithms_roundtrip() {
+        // chiffrer_cle_secrete_v2_depuis_plan — chemin d'enregistrement de
+        // cles sortant (common GeneratedSecretKey::generate): chaque algo
+        // X-Key du certificat doit produire une entree dechiffrable.
+        for algo in [AlgoCleX::X25519, AlgoCleX::X448, AlgoCleX::P384, AlgoCleX::P521] {
+            let (enveloppe, sender_sk) = destinataire_avec(algo, false);
+            let plan = selectionner_plan_chiffrage(
+                &enveloppe.enveloppe_pub,
+                &OptionsChiffrageCles::default(),
+            ).unwrap();
+            assert_eq!(algo, plan.algo_classique);
+            assert_eq!(None, plan.algo_pqc);
+
+            let cle = [0x42u8; 32];
+            let entree = chiffrer_cle_secrete_v2_depuis_plan(
+                &cle, &plan, &sender_sk, &["Test".to_string()]).unwrap();
+            assert!(!entree.est_hybride());
+            assert_eq!(algo.nom(), entree.encAlgo);
+
+            let secret = cle_entree::dechiffrer_cle_secrete_v2(
+                &entree,
+                &enveloppe.private_encryption_key.key,
+                &sender_sk.verifying_key(),
+            ).unwrap();
+            assert_eq!(cle, secret);
+        }
+    }
+
+    #[test]
+    fn plan_helper_hybride_roundtrip() {
+        // Certificat avec X-Key + X-PQC-Key → entree hybride via le helper
+        // plan (chemin save_keys), dechiffrable avec les cles runtime.
+        let (enveloppe, sender_sk) = destinataire_avec(AlgoCleX::X25519, true);
+        let plan = selectionner_plan_chiffrage(
+            &enveloppe.enveloppe_pub,
+            &OptionsChiffrageCles::default(),
+        ).unwrap();
+        assert_eq!(Some(AlgoClePQ::Mlkem768), plan.algo_pqc);
+
+        let cle = [0x63u8; 32];
+        let entree = chiffrer_cle_secrete_v2_depuis_plan(
+            &cle, &plan, &sender_sk, &[]).unwrap();
+        assert!(entree.est_hybride());
+        assert_eq!("x25519", entree.encAlgo);
+        assert_eq!(Some("mlkem-768".to_string()), entree.pqcEncAlgo);
+
+        let secret = cle_entree::dechiffrer_cle_secrete_v2_hybride(
+            &entree,
+            &enveloppe.private_encryption_key.key,
+            enveloppe.private_post_quantum_encryption_key.as_ref().unwrap().key.as_ref(),
+            &sender_sk.verifying_key(),
+        ).unwrap();
+        assert_eq!(cle, secret);
+    }
+
+    #[test]
+    fn plan_helper_incoherent_echoue() {
+        let plan = PlanChiffrageDestinataire {
+            algo_classique: AlgoCleX::X25519,
+            cle_classique_pub: vec![0u8; 32],
+            algo_pqc: Some(AlgoClePQ::Mlkem768),
+            cle_pqc_pub: None, // moitie PQC incomplete
+        };
+        let mut seed = [0u8; 32];
+        openssl::rand::rand_bytes(&mut seed).unwrap();
+        let sender_sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        assert!(chiffrer_cle_secrete_v2_depuis_plan(
+            &[0u8; 32], &plan, &sender_sk, &[]).is_err());
     }
 
     #[test]
